@@ -1,7 +1,7 @@
 # M1 specification: Vulkan forward inference
 
 **Status:** Implemented as the first working slice of the
-[vktensor architecture](ARCHITECTURE.md). See the verification commands
+[vktensor architecture](../architecture.md). See the verification commands
 and hardware result below.
 
 ## Outcome

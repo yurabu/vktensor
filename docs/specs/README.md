@@ -1,0 +1,40 @@
+# vktensor crate specification
+
+The goal is a general-purpose Rust neural-network library for high-volume,
+high-throughput workloads that keep data in GPU-local memory. The current
+contract is narrower: fixed-shape forward inference on one GPU. The
+[M1 specification](m1-forward-inference.md) defines its acceptance fixtures,
+tolerances, and steady-state measurement protocol.
+
+## Current requirements
+
+| ID | Contract | Verification |
+|---|---|---|
+| VK-01 | The Rust library must submit compute work using the Vulkan API through `ash`. Require Vulkan 1.3, a compute queue, synchronization2, and timeline semaphores. Default selection requires a physical GPU; software Vulkan is opt-in for debugging, never a silent fallback. | Review the [backend](../../src/device.rs) and [dependency manifest](../../Cargo.toml); run M1 on hardware with synchronization validation. |
+| TENSOR-01 | Accept contiguous, row-major FP32 vectors and matrices with positive dimensions. Reject incompatible shapes, devices, uninitialized reads, and sizes outside supported limits rather than dispatching invalid work. | M1 transfer and validation fixtures; [host checks](../../src/model.rs) and [GPU integration tests](../../tests/vulkan_forward.rs). |
+| MODEL-01 | For input `[B,D]`, the MLP computes `ReLU(X W1 + b1) W2 + b2`. The RBF computes one unnormalized Gaussian per center using its positive standard deviation, then applies a linear head. Both return raw `[B,O]` outputs. | M1 fixtures M, G, R, and E compare against independent FP64 calculations, including unequal widths and partial workgroups. |
+| PLAN-01 | Compile each model for a fixed batch size. A plan has one scratch slot; pending reuse returns `Busy`. Waiting establishes completion, not readback. Dropping a submission handle does not cancel the work or invalidate its output. | [Isolated kernel and controlled completion tests](../../src/plan.rs); M1 lifetime fixture E. |
+| MEM-01 | Store tensors, parameters, and plan scratch in Vulkan device-local memory. Host transfers are explicit. RBF may materialize `[B,M]` features but must not allocate `[B,M,D]` differences. Device-local does not imply dedicated VRAM on a unified-memory GPU. | Inspect [tensor allocation](../../src/tensor.rs), [plan construction](../../src/model.rs), and the [Gaussian kernel](../../shaders/gaussian.comp); run the steady-state check below. |
+| RUN-01 | After warming both input bindings, 100 alternating forward passes per model must use 100 compute submissions, zero tensor transfer bytes, zero Vulkan memory allocations, zero pipeline creations, zero host waits between kernels, and zero device-wide idle calls in the measured region. | [M1 acceptance and reporting](m1-forward-inference.md#acceptance-and-reporting) and the [hardware test](../../tests/vulkan_forward.rs). |
+
+## Limits of the current claims
+
+Resident inference is implemented; training, arbitrary graphs, dynamic
+shapes, and dataset streaming are not. M1 records a validated Intel Arc Pro
+B50 run, not cross-vendor certification or a minimum throughput guarantee.
+Before accepting a high-volume or performance milestone, specify the model
+dimensions, batch count, peak memory budget, reference GPU and driver,
+release build, warm-up, and minimum samples/second. Measure resident execution
+separately from end-to-end execution including transfers.
+
+## Keeping requirements and code in sync
+
+1. Propose a changed guarantee here or in a linked milestone before coding.
+   Give it a stable ID, an observable acceptance criterion, and explicit
+   exclusions. Keep prospective design in the [architecture](../architecture.md).
+2. In the same PR, reference the ID and update its test or measurement and
+   the implementation. For a bug violating an unchanged guarantee, add a
+   regression check; do not weaken the spec to match the bug.
+3. Run the affected checks. For hardware claims, record the tested revision,
+   device, driver, validation settings, and measured result. Report unavailable
+   hardware as unverified, not passed. Keep observations separate from thresholds.

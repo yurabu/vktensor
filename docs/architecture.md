@@ -1,8 +1,9 @@
 # vktensor architecture
 
-**Status:** The [first milestone](M1.md) implements fixed-shape MLP and
+**Status:** The [first milestone](specs/m1-forward-inference.md) implements fixed-shape MLP and
 Gaussian RBF inference through Vulkan Compute and `ash`. The broader design
 below (including graphs, optimization, and training) remains proposed.
+See the [crate specification](specs/README.md) for current requirements.
 
 ## Design goal
 
@@ -206,7 +207,7 @@ silently substitute a CPU implementation.
 
 ## Evolution and verification
 
-1. [M1: real Vulkan forward passes](M1.md) for both models, independent CPU
+1. [M1: real Vulkan forward passes](specs/m1-forward-inference.md) for both models, independent CPU
    references and repeated execution with explicit transfers.
 2. Add reusable arenas, tiled GEMM and Gaussian kernels. Measure traffic,
    peak workspace, GPU time and end-to-end throughput against M1.
