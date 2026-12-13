@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Dimensions { uint rows; uint cols; uint inner; } dims;
+layout(set = 0, binding = 0, std430) buffer Scratch { float a[]; };
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint i = gl_GlobalInvocationID.y;
+    if (i >= dims.rows || j >= dims.cols) { return; }
+    uint index = i * dims.cols + j;
+    a[index] = max(a[index], 0.0);
+}

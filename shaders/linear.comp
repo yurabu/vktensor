@@ -1,0 +1,18 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Dimensions { uint rows; uint cols; uint inner; } dims;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weights { float w[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Bias { float b[]; };
+layout(set = 0, binding = 3, std430) buffer Output { float y[]; };
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint i = gl_GlobalInvocationID.y;
+    if (i >= dims.rows || j >= dims.cols) { return; }
+    float sum = b[j];
+    for (uint k = 0; k < dims.inner; ++k) {
+        sum += x[i * dims.inner + k] * w[k * dims.cols + j];
+    }
+    y[i * dims.cols + j] = sum;
+}

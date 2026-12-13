@@ -1,0 +1,10 @@
+[package]
+name = "vktensor"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ash = "0.38"
+
+[build-dependencies]
+naga = { version = "=27.0.3", features = ["glsl-in", "spv-out"] }
