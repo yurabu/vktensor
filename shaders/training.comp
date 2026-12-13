@@ -1,0 +1,176 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input { float X[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Targets { float T[]; };
+layout(set = 0, binding = 2, std430) buffer Arena { float A[]; };
+layout(set = 0, binding = 3, std430) buffer Output { float Y[]; };
+
+layout(push_constant) uniform Constants {
+    uint op;
+    uint d;
+    uint h;
+    uint o;
+    uint b;
+    uint model;
+    uint start;
+    uint stride;
+    uint rows;
+    uint valid;
+    uint rate;
+    uint stepLow;
+    uint stepHigh;
+    uint training;
+} p;
+
+float sigmaAt(uint j, uint bias) {
+    float width = A[bias + j];
+    if (p.model == 1u) { return width; }
+    float z = exp(-abs(width));
+    return max(width, 0.0) + (z < 1e-4 ? z : log(1.0 + z)) + 1e-4;
+}
+
+float difference(uint xBase, uint i, uint j, uint k) {
+    return A[xBase + i * p.d + k] - A[j * p.d + k];
+}
+
+bool finite(float v) { return !isnan(v) && !isinf(v); }
+
+void main() {
+    uint i = gl_GlobalInvocationID.y;
+    uint j = gl_GlobalInvocationID.x;
+    uint bias = p.d * p.h;
+    uint head = bias + p.h;
+    uint headBias = head + p.h * p.o;
+    uint count = headBias + p.o;
+    uint status = 2u * count;
+    uint xBase = status + 2u;
+    uint tBase = xBase + p.b * p.d;
+    uint feature = tBase + p.b * p.o;
+    uint outputBase = feature + p.b * p.h;
+    uint hiddenGrad = outputBase + p.b * p.o;
+
+    if (p.op == 0u) {
+        if (i >= p.valid) { return; }
+        uint row = (p.start + i * p.stride) % p.rows;
+        if (j < p.d) { A[xBase + i * p.d + j] = X[row * p.d + j]; }
+        if (p.training != 0u && j < p.o) { A[tBase + i * p.o + j] = T[row * p.o + j]; }
+    } else if (p.op == 1u) {
+        if (i >= p.valid || j >= p.h) { return; }
+        float value = 0.0;
+        if (p.model == 0u) {
+            value = A[bias + j];
+            for (uint k = 0u; k < p.d; ++k) {
+                value += A[xBase + i * p.d + k] * A[k * p.h + j];
+            }
+            if (finite(value)) { value = max(value, 0.0); }
+        } else {
+            float sigma = sigmaAt(j, bias);
+            for (uint k = 0u; k < p.d; ++k) {
+                float delta = difference(xBase, i, j, k) / sigma;
+                value += delta * delta;
+            }
+            value = exp(-0.5 * value);
+        }
+        A[feature + i * p.h + j] = value;
+    } else if (p.op == 2u) {
+        if (i >= p.b || j >= p.o) { return; }
+        float value = 0.0;
+        if (i < p.valid) {
+            value = A[headBias + j];
+            for (uint k = 0u; k < p.h; ++k) {
+                value += A[feature + i * p.h + k] * A[head + k * p.o + j];
+            }
+        }
+        if (p.training != 0u && i < p.valid) {
+            A[outputBase + i * p.o + j] = value - A[tBase + i * p.o + j];
+        } else if (p.training == 0u) {
+            Y[i * p.o + j] = value;
+        }
+    } else if (p.op == 3u) {
+        if (i >= p.valid || j >= p.h) { return; }
+        float sum = 0.0;
+        for (uint k = 0u; k < p.o; ++k) {
+            sum += A[outputBase + i * p.o + k] * A[head + j * p.o + k];
+        }
+        float f = A[feature + i * p.h + j];
+        if (p.model == 0u) {
+            A[hiddenGrad + i * p.h + j] = f > 0.0 ? sum : 0.0;
+        } else {
+            A[hiddenGrad + i * p.h + j] = sum * f;
+        }
+    } else if (p.op == 4u) {
+        uint width = min(count, 256u);
+        if (j >= width) { return; }
+        uint index = i * width + j;
+        if (index >= count || (p.model == 1u && index < head)) { return; }
+        float sum = 0.0;
+        if (index >= head) {
+            uint offset = index - head;
+            uint unit = offset / p.o;
+            uint col = offset % p.o;
+            for (uint r = 0u; r < p.valid; ++r) {
+                float f = unit == p.h ? 1.0 : A[feature + r * p.h + unit];
+                sum += f * A[outputBase + r * p.o + col];
+            }
+        } else if (p.model == 0u) {
+            uint unit = index % p.h;
+            for (uint r = 0u; r < p.valid; ++r) {
+                float f = index >= bias ? 1.0 : A[xBase + r * p.d + index / p.h];
+                sum += f * A[hiddenGrad + r * p.h + unit];
+            }
+        } else {
+            bool isWidth = index >= bias;
+            uint unit = isWidth ? index - bias : index / p.d;
+            float sigma = sigmaAt(unit, bias);
+            for (uint r = 0u; r < p.valid; ++r) {
+                float g = A[hiddenGrad + r * p.h + unit];
+                // Zero Gaussian contributions have the limiting derivative zero.
+                if (g == 0.0) { continue; }
+                if (isWidth) {
+                    float distance = 0.0;
+                    for (uint k = 0u; k < p.d; ++k) {
+                        float delta = difference(xBase, r, unit, k) / sigma;
+                        distance += delta * delta;
+                    }
+                    sum += g * distance;
+                } else {
+                    sum += g * (difference(xBase, r, unit, index % p.d) / sigma);
+                }
+            }
+            sum /= sigma;
+            if (isWidth) {
+                float raw = A[index];
+                float z = exp(-abs(raw));
+                sum *= (raw >= 0.0 ? 1.0 : z) / (1.0 + z);
+            }
+        }
+        A[count + index] = sum * (2.0 / float(p.valid * p.o));
+    } else if (p.op == 5u) {
+        if (i != 0u || j != 0u) { return; }
+        float loss = 0.0;
+        for (uint k = 0u; k < p.valid * p.o; ++k) {
+            float e = A[outputBase + k];
+            loss += e * e;
+        }
+        loss /= float(p.valid * p.o);
+        bool ok = finite(loss);
+        for (uint k = p.model == 1u ? head : 0u; k < count && ok; ++k) {
+            float grad = A[count + k];
+            ok = finite(grad) && finite(A[k] - uintBitsToFloat(p.rate) * grad);
+        }
+        if (!ok && A[status] == 0.0 && A[status + 1u] == 0.0) {
+            A[status] = float(p.stepLow);
+            A[status + 1u] = float(p.stepHigh);
+        }
+        Y[0] = loss;
+    } else if (p.op == 6u) {
+        if (A[status] != 0.0 || A[status + 1u] != 0.0) { return; }
+        uint width = min(count, 256u);
+        if (j >= width) { return; }
+        uint index = i * width + j;
+        if (index < count && (p.model != 1u || index >= head)) {
+            A[index] -= uintBitsToFloat(p.rate) * A[count + index];
+        }
+    }
+}

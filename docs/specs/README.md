@@ -2,13 +2,13 @@
 
 The goal is a general-purpose Rust neural-network library for high-volume,
 high-throughput workloads that keep data in GPU-local memory. The current
-contract is narrower: fixed-shape forward inference on one GPU. The
+contract is narrower: fixed-shape inference and MSE/SGD training on one GPU. The
 [M1 specification](m1-forward-inference.md) defines its acceptance fixtures,
 tolerances, and steady-state measurement protocol.
 
-**Next milestone (proposed):** [M2 training and comparative benchmarks](m2-training.md)
-specifies GPU backpropagation, real-data learning checks and matched MLP vs
-Gaussian RBF measurements. These are not current release guarantees.
+[M2 training and comparative benchmarks](m2-training.md) defines GPU
+backpropagation, real-data learning checks, and matched MLP vs Gaussian RBF
+measurements. Its evidence section distinguishes observed results from acceptance targets.
 
 ## Current requirements
 
@@ -23,8 +23,8 @@ Gaussian RBF measurements. These are not current release guarantees.
 
 ## Limits of the current claims
 
-Resident inference is implemented; training, arbitrary graphs, dynamic
-shapes, and dataset streaming are not. M1 records a validated Intel Arc Pro
+Resident inference and fixed-shape training are implemented; arbitrary graphs,
+dynamic shapes, and dataset streaming are not. M1 records a validated Intel Arc Pro
 B50 run, not cross-vendor certification or a minimum throughput guarantee.
 Before accepting a high-volume or performance milestone, specify the model
 dimensions, batch count, peak memory budget, reference GPU and driver,

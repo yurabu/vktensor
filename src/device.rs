@@ -51,6 +51,13 @@ pub(crate) struct Metrics {
     pub downloaded: AtomicU64,
 }
 
+#[derive(Default)]
+struct Allocations {
+    count: u32,
+    bytes: u64,
+    peak: u64,
+}
+
 #[derive(Clone)]
 pub struct Device(pub(crate) Arc<Context>);
 
@@ -99,7 +106,7 @@ pub(crate) struct Context {
     pub limits: vk::PhysicalDeviceLimits,
     pub max_allocation_size: u64,
     pub max_buffer_size: u64,
-    live_allocations: Mutex<u32>,
+    live_allocations: Mutex<Allocations>,
     pub family: u32,
     pub timeline: vk::Semaphore,
     queue: vk::Queue,
@@ -299,7 +306,7 @@ impl Device {
             limits: props.limits,
             max_allocation_size: maintenance.max_memory_allocation_size,
             max_buffer_size: maintenance4.max_buffer_size,
-            live_allocations: Mutex::new(0),
+            live_allocations: Mutex::new(Allocations::default()),
             family,
             timeline: vk::Semaphore::null(),
             queue,
@@ -340,6 +347,21 @@ impl Device {
             device_idle_calls: 0,
         }
     }
+
+    /// Peak bytes in live Vulkan memory allocations, including staging buffers
+    /// (not driver-internal memory). Reset applies to all clones of this device.
+    pub fn peak_allocated_bytes(&self, reset: bool) -> u64 {
+        let mut allocations = self
+            .0
+            .live_allocations
+            .lock()
+            .expect("allocation mutex poisoned");
+        let peak = allocations.peak;
+        if reset {
+            allocations.peak = allocations.bytes;
+        }
+        peak
+    }
 }
 
 impl Context {
@@ -348,22 +370,32 @@ impl Context {
             .live_allocations
             .lock()
             .expect("allocation mutex poisoned");
-        if *live >= self.limits.max_memory_allocation_count {
+        if live.count >= self.limits.max_memory_allocation_count {
             return Err(Error::ResourceLimit("maxMemoryAllocationCount reached"));
         }
+        let bytes = live
+            .bytes
+            .checked_add(info.allocation_size)
+            .ok_or(Error::ResourceLimit(
+                "live Vulkan allocation bytes overflow",
+            ))?;
         let memory = unsafe { self.raw.allocate_memory(info, None) }
             .map_err(|e| Error::vulkan("allocate Vulkan memory", e))?;
-        *live += 1;
+        live.count += 1;
+        live.bytes = bytes;
+        live.peak = live.peak.max(bytes);
         self.metrics.allocations.fetch_add(1, Relaxed);
         Ok(memory)
     }
 
-    pub fn free(&self, memory: vk::DeviceMemory) {
-        unsafe { self.raw.free_memory(memory, None) };
-        *self
+    pub fn free(&self, memory: vk::DeviceMemory, bytes: u64) {
+        let mut live = self
             .live_allocations
             .lock()
-            .expect("allocation mutex poisoned") -= 1;
+            .expect("allocation mutex poisoned");
+        unsafe { self.raw.free_memory(memory, None) };
+        live.count -= 1;
+        live.bytes -= bytes;
     }
 
     pub fn submit(&self, cmd: vk::CommandBuffer) -> Result<u64> {

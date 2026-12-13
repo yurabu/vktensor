@@ -4,7 +4,7 @@ use naga::{ShaderStage, back::spv, front::glsl, valid};
 
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    for shader in ["linear", "relu", "gaussian"] {
+    for shader in ["linear", "relu", "gaussian", "training"] {
         let path = format!("shaders/{shader}.comp");
         println!("cargo:rerun-if-changed={path}");
         let source = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));

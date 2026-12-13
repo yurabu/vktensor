@@ -69,6 +69,7 @@ pub(crate) struct Buffer {
     pub raw: vk::Buffer,
     pub bytes: u64,
     memory: vk::DeviceMemory,
+    allocation_bytes: u64,
     coherent: bool,
 }
 
@@ -108,6 +109,7 @@ impl Buffer {
             raw,
             bytes,
             memory: vk::DeviceMemory::null(),
+            allocation_bytes: 0,
             coherent: false,
         };
         let needs = unsafe { context.raw.get_buffer_memory_requirements(raw) };
@@ -137,6 +139,7 @@ impl Buffer {
             .allocation_size(needs.size)
             .memory_type_index(index as u32);
         buffer.memory = context.allocate(&allocate)?;
+        buffer.allocation_bytes = needs.size;
         unsafe { context.raw.bind_buffer_memory(raw, buffer.memory, 0) }
             .map_err(|e| Error::vulkan("bind buffer memory", e))?;
         Ok(buffer)
@@ -173,7 +176,7 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe { self.context.raw.destroy_buffer(self.raw, None) };
         if self.memory != vk::DeviceMemory::null() {
-            self.context.free(self.memory);
+            self.context.free(self.memory, self.allocation_bytes);
         }
     }
 }
@@ -209,6 +212,16 @@ impl Drop for Mapping<'_> {
 }
 
 fn copy(src: &Arc<Buffer>, dst: &Arc<Buffer>, download: bool) -> Result<()> {
+    copy_region(src, dst, download, 0, src.bytes)
+}
+
+fn copy_region(
+    src: &Arc<Buffer>,
+    dst: &Arc<Buffer>,
+    download: bool,
+    src_offset: u64,
+    bytes: u64,
+) -> Result<()> {
     let context = &src.context;
     let commands = Commands::new(context)?;
     commands.begin()?;
@@ -226,7 +239,7 @@ fn copy(src: &Arc<Buffer>, dst: &Arc<Buffer>, download: bool) -> Result<()> {
             cmd,
             src.raw,
             dst.raw,
-            &[vk::BufferCopy::default().size(src.bytes)],
+            &[vk::BufferCopy::default().src_offset(src_offset).size(bytes)],
         )
     };
     if download {
@@ -246,7 +259,7 @@ fn copy(src: &Arc<Buffer>, dst: &Arc<Buffer>, download: bool) -> Result<()> {
     } else {
         &context.metrics.uploaded
     };
-    count.fetch_add(src.bytes, Relaxed);
+    count.fetch_add(bytes, Relaxed);
     let result = context.wait(value);
     if let Err(error) = &result
         && !matches!(error, Error::DeviceLost)
@@ -297,20 +310,36 @@ impl Tensor {
     }
 
     pub fn download(&self) -> Result<Vec<f32>> {
+        self.download_range(0..self.shape.len())
+    }
+
+    pub(crate) fn download_range(&self, range: std::ops::Range<usize>) -> Result<Vec<f32>> {
+        if range.is_empty() || range.end > self.shape.len() {
+            return Err(Error::Shape(
+                "download range must be nonempty and inside the tensor",
+            ));
+        }
         match &self.state {
             State::Empty => return Err(Error::Uninitialized),
             State::Ready => {}
             State::Produced(flight) => flight.wait()?,
         }
+        let bytes = (range.len() * size_of::<f32>()) as u64;
         let staging = Arc::new(Buffer::staging(
             &self.buffer.context,
-            self.shape.bytes(),
+            bytes,
             vk::BufferUsageFlags::TRANSFER_DST,
         )?);
-        copy(&self.buffer, &staging, true)?;
+        copy_region(
+            &self.buffer,
+            &staging,
+            true,
+            (range.start * size_of::<f32>()) as u64,
+            bytes,
+        )?;
         let mapped = staging.map()?;
         mapped.sync(false)?;
-        let mut values = vec![0.0f32; self.shape.len()];
+        let mut values = vec![0.0f32; range.len()];
         unsafe {
             ptr::copy_nonoverlapping(mapped.data.cast::<f32>(), values.as_mut_ptr(), values.len())
         };

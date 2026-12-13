@@ -1,10 +1,11 @@
 # vktensor
 
-`vktensor` is a Rust library for neural-network inference on GPU-resident
+`vktensor` is a Rust library for neural-network inference and training on GPU-resident
 FP32 tensors. It uses the Vulkan compute API through the `ash` Rust bindings.
 The current release supports two fixed-shape models: a one-hidden-layer MLP
 with ReLU and a Gaussian radial basis function (RBF) network with a linear
-output. Both accept caller-supplied parameters; neither trains them.
+output. Both accept caller-supplied parameters for inference. A fixed-shape
+training plan fits either model on Vulkan with mean squared error and SGD.
 
 ## Getting started
 
@@ -33,6 +34,44 @@ fn main() -> Result<()> {
 
 Reuse the plan and compatible device tensors for repeated passes. Waiting
 for completion does not transfer the output; `download()` does.
+
+## Training
+
+`TrainingPlan` owns the parameters and scratch for one fixed batch size.
+Upload features and targets once, then call `step` with a `Batch` describing
+which rows to gather on-device. Choose `Mlp`, `FixedRbf` (train the head only),
+or `TrainableRbf` (also learn centers and widths). `predict` evaluates the
+same parameters and `parameters` exports a checkpoint. Call `check_finite`
+at a reporting boundary to detect rejected updates without a readback on
+every step.
+
+```rust
+use vktensor::{Batch, Device, DeviceOptions, Result, TrainingModel, TrainingPlan};
+
+fn main() -> Result<()> {
+    let device = Device::new(DeviceOptions::default())?;
+    let x = device.upload([2, 1], &[1., 2.])?;
+    let targets = device.upload([2, 1], &[2., 4.])?;
+    // Hidden weight and bias, then head weight and bias.
+    let mut train = TrainingPlan::new(&device, TrainingModel::Mlp, 2, 1, 1, 1,
+                                      &[1., 0., 1., 0.])?;
+    let mut loss = device.empty([1])?;
+    train.step(&x, &targets, Batch { start: 0, stride: 1, valid: 2 },
+               0.01, &mut loss)?.wait()?;
+    train.check_finite()?;
+    println!("Pre-update MSE: {}", loss.download()?[0]);
+    Ok(())
+}
+```
+
+Try a short, synthetic comparison without downloading any datasets:
+
+```powershell
+cargo run --release --example m2_benchmark -- --out .\target\m2-demo --synthetic --epochs 20 --seeds 1
+```
+
+See the [M2 specification](docs/specs/m2-training.md#running-the-checks) for
+real-data inputs, report columns, and GPU correctness checks.
 
 ## Verification and documentation
 

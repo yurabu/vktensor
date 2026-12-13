@@ -1,8 +1,8 @@
 # M2 specification: GPU training and MLP vs Gaussian RBF benchmarks
 
-**Status:** Proposed, not implemented. Builds on [M1 inference](m1-forward-inference.md)
-and the [model equations](../architecture.md#models). The criteria below are
-targets, not measured results.
+**Status:** Implemented. Builds on [M1 inference](m1-forward-inference.md)
+and the [model equations](../architecture.md#models). See
+[hardware evidence](#hardware-evidence) for verified runs and their limits.
 
 ## Outcome
 
@@ -56,8 +56,9 @@ learning rates before submission.
 
 For trainable widths use `sigma = softplus(raw) + 1e-4` in normalized
 feature units, with numerically stable softplus and
-`dRaw = dSigma * sigmoid(raw)`. Refresh inverse scales before the next
-forward pass. Never allocate `[B,M,D]` differences. Fixed RBF must leave
+`dRaw = dSigma * sigmoid(raw)`. Evaluate the current effective width in
+the forward pass; do not cache stale inverse scales. Never allocate
+`[B,M,D]` differences. Fixed RBF must leave
 centers and widths bitwise unchanged. Fail runs with non-finite loss,
 parameters or gradients; record the failing step rather than dropping a run.
 
@@ -133,8 +134,8 @@ not generalization to new photographs.
 
 - XOR is a full-batch MLP smoke test, not a benchmark. For comparisons use
   `H = M = 128`, batch size 32 for tabular data and 256 for generated data
-  and images. Sweep 32 and 512
-  hidden units as additional Concrete comparisons. Run 1,000 epochs for
+  and images. Sweep 32 and 512 hidden units as additional Concrete
+  comparisons. Run 1,000 epochs for
   the fixed-budget comparison. Use seeds 0 through 4 and publish the
   generator and split algorithm. Pair splits and epoch orders across models.
 - With one width per center, both models store `D*H + H + H*O + O`
@@ -178,6 +179,108 @@ plus a per-run summary and aggregate table. Include:
   learning gates. Summarize time to target over successful runs only, with
   the denominator visible. Keep failures and raw measurements in the report.
 
-At implementation time, add exact verification commands, dataset preparation
-instructions and a hardware results section as in [M1](m1-forward-inference.md#acceptance-and-reporting).
-Keep M1 checks passing. Do not infer cross-vendor support from one device.
+Training metrics in `epochs.csv` use the model at the end of the epoch, not
+an average of the pre-update losses. `runs.csv` contains the selected test
+metrics and timings. `aggregate.csv` contains paired-seed summaries.
+`trials.csv` records each learning-rate trial and its first failed step, if
+any. A failed measured run appears in `failures.csv` and leaves any completed
+epoch rows intact. Missing sample standard deviations (fewer than two
+observations) are represented as `NaN`. `metadata.txt` lists split sizes,
+SplitMix64 seeds, FNV-1a file and split checksums, and normalization statistics.
+Peak allocated bytes count live `VkDeviceMemory`, including staging and
+overlapping checkpoints, but not driver-internal memory.
+
+The split groups rows by their input bits (canonicalizing signed zero),
+shuffles the groups with seeded Fisher-Yates, and assigns groups by their
+midpoint in the shuffled row order. The runner shuffles training rows once
+with Fisher-Yates. Each epoch gathers a seeded cyclic permutation with a
+stride coprime to the training row count; it covers each row once without
+uploading new index data. RBF initialization samples training centers with
+replacement and uses twice the distance to the nearest distinct center
+(minimum `0.1`, fallback `1.0` when no distinct center exists). Both RBFs
+receive the same head, also used to initialize the MLP head. The head
+weights are normal with standard deviation `1/sqrt(H)` and zero bias.
+The three learning-rate trials use `0.0025`, `0.01`, and `0.025` times
+`min(1,128/H)`, each for up to 10 epochs. The score is the best validation
+RMSE in the trial. The measurement restarts from the original parameters.
+
+## Running the checks
+
+The public [training API](../../src/training.rs) uses one packed parameter
+slice at compilation. It is hidden weights and biases for MLP, or centers
+and widths for RBF, followed by head weights and bias. Use actual widths
+for fixed RBF and raw widths for trainable RBF. `step` returns a submission
+and writes the pre-update MSE to the caller's `[1]` tensor. Wait before
+reusing the plan. `predict` uses the same slot and writes zero to padded
+output rows. `check_finite` explicitly reads the first rejected step; a
+rejected step freezes the parameters rather than partially updating them.
+`parameters` returns the packed values for a valid checkpoint.
+
+On a physical GPU with the Khronos validation layer available:
+
+```powershell
+$env:VKTENSOR_VALIDATION = '1'
+cargo test --all-targets -- --include-ignored --nocapture
+Remove-Item Env:VKTENSOR_VALIDATION
+```
+
+`cargo test --lib` and `cargo test --example m2_benchmark` are offline
+host-only checks by default. The release benchmark below times completed
+GPU updates without synchronization validation. Use a new output directory
+for each run to avoid overwriting reports.
+
+- Concrete: download the UCI workbook and export the first worksheet to
+  comma-delimited CSV, with eight numeric features then the MPa target.
+  Remove the workbook header or preserve the header beginning with `Cement`.
+  Use a decimal point and retain all 1,030 rows in source order.
+- Wine: extract the UCI archive and use the original semicolon-delimited
+  `winequality-red.csv` and `winequality-white.csv`.
+- Photo: provide a binary P6 RGB PPM with maximum value 255. Start with a
+  small, redistributable or user-owned photograph. The runner exports the
+  original, the train/validation/test mask (red/green/blue), and per-model
+  RGB predictions and error maps at the specified epochs.
+
+```powershell
+cargo run --release --example m2_benchmark -- --out .\target\m2-results `
+  --synthetic --concrete .\data\concrete.csv --wine-red .\data\winequality-red.csv `
+  --wine-white .\data\winequality-white.csv --photo .\data\photo.ppm
+```
+
+Add `--epochs 20 --seeds 1 --hidden 128` for a smoke run, not acceptance.
+With no dataset flags, the runner uses the generated sine and surface.
+Use `--target-fraction` and `--time-budget-seconds` to declare alternatives
+to the default `0.8` target fraction and `1 s` resident time budget.
+
+## Hardware evidence
+
+The M2 implementation on top of `bbe0957` was tested on an Intel Arc Pro B50
+(driver `101.9175`, Vulkan `1.4.359`). With Khronos synchronization validation
+enabled, all M1 and M2 hardware tests passed, including finite differences
+for the MLP and Gaussian feature parameters, masked tails, pending submissions, numerical failure
+handling, and 100 resident updates per model. The latter had no tensor
+transfers, memory allocations, pipeline creations, inter-kernel host waits,
+or device-wide idle calls in the measured region. This is not cross-vendor
+validation.
+
+A release comparison on Concrete used 128 hidden units or centers, batch
+size 32, 120 epochs, and five paired seeds. Validation layers were disabled
+for timing. The common per-split validation target was 80% of the
+training-mean predictor's validation RMSE. All 15 runs reached it.
+
+| Model | Median test RMSE (MPa) | Mean updates to target | Mean resident time to target | Mean resident time, 120 epochs |
+|---|---:|---:|---:|---:|
+| MLP | 6.30 | 36.8 | 31.8 ms | 2.81 s |
+| Fixed RBF | 9.28 | 73.6 | 33.0 ms | 1.27 s |
+| Trainable RBF | 8.97 | 73.6 | 74.1 ms | 3.02 s |
+
+The training-mean baseline had median test RMSE of 17.02 MPa. The MLP
+had the lowest test error on this configuration; fixed RBF had the
+shortest total resident time. These are shortened-run observations,
+not the full 1,000-epoch benchmark matrix or a performance guarantee.
+
+A separate 20-epoch smoke run completed all three models on sine, surface,
+Concrete, both Wine variants, and a 64 x 64 downsample of NASA photograph
+[AS11-40-5903](https://images.nasa.gov/details/as11-40-5903). A one-seed,
+1,000-epoch run on a 16 x 16 downsample verified all four image checkpoint
+exports. Held-out PSNR for that run was 17.87 dB (MLP), 17.81 dB (fixed
+RBF), and 18.26 dB (trainable RBF).

@@ -1,9 +1,10 @@
 # vktensor architecture
 
 **Status:** The [first milestone](specs/m1-forward-inference.md) implements fixed-shape MLP and
-Gaussian RBF inference through Vulkan Compute and `ash`. The proposed
-[second milestone](specs/m2-training.md) adds training and comparative
-benchmarks. The broader design below remains proposed.
+Gaussian RBF inference through Vulkan Compute and `ash`. The
+[second milestone](specs/m2-training.md) adds fixed-shape MSE/SGD training
+and comparative benchmarks. Graph compilation and the later milestones
+remain proposed.
 See the [crate specification](specs/README.md) for current requirements.
 
 ## Design goal
@@ -162,9 +163,9 @@ iterative alternatives before relying on FP32 for ill-conditioned problems.
 
 ## Compilation and execution
 
-Start with fixed forward sequences. Generalize to a typed graph when training
-or branching requires it. Validate shapes; append gradients and updates only
-for gradient training; remove dead work; fuse legal operations; select
+Start with fixed forward and backward sequences. Generalize to a typed graph
+when model composition or branching requires it. Validate shapes; append
+gradients and updates only for gradient training; remove dead work; fuse legal operations; select
 kernels; assign storage; finally derive barriers from actual buffer accesses.
 Preserve stateful updates and all values required by the backward pass.
 

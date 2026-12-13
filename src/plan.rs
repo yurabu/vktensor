@@ -6,6 +6,7 @@ use crate::{
 use ash::vk;
 use std::{
     io::Cursor,
+    ops::Range,
     sync::{Arc, Mutex, atomic::Ordering::Relaxed},
 };
 
@@ -22,6 +23,7 @@ enum Kernel {
     Linear,
     Relu,
     Gaussian,
+    Training,
 }
 
 impl Kernel {
@@ -30,6 +32,7 @@ impl Kernel {
             Self::Linear => include_bytes!(concat!(env!("OUT_DIR"), "/linear.spv")),
             Self::Relu => include_bytes!(concat!(env!("OUT_DIR"), "/relu.spv")),
             Self::Gaussian => include_bytes!(concat!(env!("OUT_DIR"), "/gaussian.spv")),
+            Self::Training => include_bytes!(concat!(env!("OUT_DIR"), "/training.spv")),
         }
     }
 }
@@ -38,6 +41,7 @@ pub(crate) enum Slot {
     Input,
     Output,
     Scratch,
+    Target,
     Parameter(Arc<Buffer>),
 }
 
@@ -45,12 +49,14 @@ pub(crate) struct Dispatch {
     kernel: Kernel,
     dims: [u32; 3],
     slots: [Option<Slot>; 4],
+    training: Option<[u32; 6]>,
 }
 
 impl Dispatch {
     pub(crate) fn linear(rows: usize, layer: &Linear, input: Slot, output: Slot) -> Self {
         Self {
             kernel: Kernel::Linear,
+            training: None,
             dims: [rows as u32, layer.cols as u32, layer.inner as u32],
             slots: [
                 Some(input),
@@ -64,6 +70,7 @@ impl Dispatch {
     pub(crate) fn gaussian(rows: usize, layer: &GaussianRbf, output: Slot) -> Self {
         Self {
             kernel: Kernel::Gaussian,
+            training: None,
             dims: [rows as u32, layer.cols as u32, layer.inner as u32],
             slots: [
                 Some(Slot::Input),
@@ -77,8 +84,23 @@ impl Dispatch {
     pub(crate) fn relu(rows: usize, cols: usize) -> Self {
         Self {
             kernel: Kernel::Relu,
+            training: None,
             dims: [rows as u32, cols as u32, 0],
             slots: [Some(Slot::Scratch), None, None, None],
+        }
+    }
+
+    pub(crate) fn training(rows: usize, cols: usize, constants: [u32; 6], arena: &Tensor) -> Self {
+        Self {
+            kernel: Kernel::Training,
+            dims: [rows as u32, cols as u32, 0],
+            slots: [
+                Some(Slot::Input),
+                Some(Slot::Target),
+                Some(Slot::Parameter(arena.buffer.clone())),
+                Some(Slot::Output),
+            ],
+            training: Some(constants),
         }
     }
 
@@ -95,7 +117,7 @@ struct Resources {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     descriptors: vk::DescriptorPool,
-    pipelines: [vk::Pipeline; 3],
+    pipelines: [vk::Pipeline; 4],
 }
 
 impl Drop for Resources {
@@ -122,7 +144,7 @@ impl Resources {
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             descriptors: vk::DescriptorPool::null(),
-            pipelines: [vk::Pipeline::null(); 3],
+            pipelines: [vk::Pipeline::null(); 4],
         };
         let raw = &context.raw;
         let bindings: [_; 4] = std::array::from_fn(|i| {
@@ -141,7 +163,11 @@ impl Resources {
         .map_err(|e| Error::vulkan("create descriptor set layout", e))?;
         let push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size(12)];
+            .size(if resources.stages.iter().any(|s| s.training.is_some()) {
+                56
+            } else {
+                12
+            })];
         let layout = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(std::slice::from_ref(&resources.set_layout))
             .push_constant_ranges(&push);
@@ -178,14 +204,23 @@ impl Resources {
         Ok(resources)
     }
 
-    fn record(&self, input: &Buffer, output: &Buffer) -> Result<()> {
+    fn record(
+        &self,
+        input: &Buffer,
+        target: Option<&Buffer>,
+        output: &Buffer,
+        stages: Range<usize>,
+        dynamic: [u32; 8],
+    ) -> Result<()> {
         let context = &self.commands.context;
         let cmd = self.commands.cmd;
         self.commands.begin()?;
         // Cover accesses from earlier submissions on this queue, including buffer reuse
         // by a different plan and transfers outside the forward pass.
         context.barrier(cmd, ALL_GPU_ACCESS, COMPUTE_ACCESS);
-        for (index, (stage, &set)) in self.stages.iter().zip(&self.sets).enumerate() {
+        for index in stages.clone() {
+            let stage = &self.stages[index];
+            let set = self.sets[index];
             let count = stage.slots.iter().flatten().count();
             let mut infos = [vk::DescriptorBufferInfo::default(); 4];
             for (info, slot) in infos.iter_mut().zip(stage.slots.iter().flatten()) {
@@ -193,6 +228,7 @@ impl Resources {
                     Slot::Input => input,
                     Slot::Output => output,
                     Slot::Scratch => self.scratch.as_ref().expect("scratch slot allocated"),
+                    Slot::Target => target.unwrap_or(input),
                     Slot::Parameter(buffer) => buffer,
                 }
                 .descriptor();
@@ -205,7 +241,6 @@ impl Resources {
                     .buffer_info(std::slice::from_ref(&infos[i]))
             });
             let [x, y] = stage.groups();
-            let constants = stage.dims.map(u32::to_ne_bytes);
             unsafe {
                 let raw = &context.raw;
                 raw.update_descriptor_sets(&writes[..count], &[]);
@@ -222,16 +257,29 @@ impl Resources {
                     &[set],
                     &[],
                 );
-                raw.cmd_push_constants(
-                    cmd,
-                    self.layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    constants.as_flattened(),
-                );
+                if let Some(fixed) = stage.training {
+                    let mut training = [0; 14];
+                    training[..6].copy_from_slice(&fixed);
+                    training[6..].copy_from_slice(&dynamic);
+                    raw.cmd_push_constants(
+                        cmd,
+                        self.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        training.map(u32::to_ne_bytes).as_flattened(),
+                    );
+                } else {
+                    raw.cmd_push_constants(
+                        cmd,
+                        self.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        stage.dims.map(u32::to_ne_bytes).as_flattened(),
+                    );
+                }
                 raw.cmd_dispatch(cmd, x, y, 1);
             }
-            if index + 1 != self.stages.len() {
+            if index + 1 != stages.end {
                 context.barrier(cmd, COMPUTE_ACCESS, COMPUTE_ACCESS);
             }
         }
@@ -276,10 +324,94 @@ fn create_pipeline(
 }
 
 pub struct Plan {
-    resources: Arc<Resources>,
+    work: Work,
     input: Shape,
     output: Shape,
+}
+
+pub(crate) struct Work {
+    resources: Arc<Resources>,
     previous: Mutex<Option<Arc<Flight>>>,
+}
+
+impl Work {
+    pub(crate) fn stage_count(&self) -> usize {
+        self.resources.stages.len()
+    }
+
+    pub(crate) fn new(
+        device: &Device,
+        scratch: Option<Shape>,
+        stages: Vec<Dispatch>,
+    ) -> Result<Self> {
+        let limits = &device.0.limits;
+        for stage in &stages {
+            let [x, y] = stage.groups();
+            if x > limits.max_compute_work_group_count[0]
+                || y > limits.max_compute_work_group_count[1]
+            {
+                return Err(Error::ResourceLimit(
+                    "dispatch exceeds maxComputeWorkGroupCount",
+                ));
+            }
+        }
+        Ok(Self {
+            resources: Arc::new(Resources::new(&device.0, scratch, stages)?),
+            previous: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn wait(&self) -> Result<()> {
+        if let Some(flight) = &*self.previous.lock().expect("plan mutex poisoned") {
+            flight.wait()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit(
+        &self,
+        input: &Tensor,
+        target: Option<&Tensor>,
+        output: &mut Tensor,
+        stages: Range<usize>,
+        dynamic: [u32; 8],
+    ) -> Result<Submission> {
+        let context = &self.resources.commands.context;
+        input.on(context)?;
+        output.on(context)?;
+        if let Some(target) = target {
+            target.on(context)?;
+            target.input_ready()?;
+        }
+        let mut previous = self.previous.lock().expect("plan mutex poisoned");
+        if let Some(flight) = &*previous {
+            flight.require_complete()?;
+        }
+        input.input_ready()?;
+        output.output_available()?;
+        self.resources.record(
+            &input.buffer,
+            target.map(|t| t.buffer.as_ref()),
+            &output.buffer,
+            stages,
+            dynamic,
+        )?;
+        let value = context.submit(self.resources.commands.cmd)?;
+        context.metrics.compute.fetch_add(1, Relaxed);
+        let flight = Arc::new(Flight {
+            context: context.clone(),
+            value,
+            keepalive: Mutex::new(Some(KeepAlive {
+                _resources: self.resources.clone(),
+                _input: input.buffer.clone(),
+                _target: target.map(|t| t.buffer.clone()),
+                _output: output.buffer.clone(),
+            })),
+        });
+        *previous = Some(flight.clone());
+        output.state = State::Produced(flight.clone());
+        Ok(Submission(flight))
+    }
 }
 
 impl Plan {
@@ -291,7 +423,7 @@ impl Plan {
         stages: Vec<Dispatch>,
     ) -> Result<Self> {
         let limits = &device.0.limits;
-        for shape in [Some(input), Some(output), scratch].into_iter().flatten() {
+        for shape in [input, output] {
             if shape.bytes() > u64::from(limits.max_storage_buffer_range) {
                 return Err(Error::ResourceLimit(
                     "plan tensor exceeds maxStorageBufferRange",
@@ -305,21 +437,10 @@ impl Plan {
                 ));
             }
         }
-        for stage in &stages {
-            let [x, y] = stage.groups();
-            if x > limits.max_compute_work_group_count[0]
-                || y > limits.max_compute_work_group_count[1]
-            {
-                return Err(Error::ResourceLimit(
-                    "dispatch exceeds maxComputeWorkGroupCount",
-                ));
-            }
-        }
         Ok(Self {
-            resources: Arc::new(Resources::new(&device.0, scratch, stages)?),
+            work: Work::new(device, scratch, stages)?,
             input,
             output,
-            previous: Mutex::new(None),
         })
     }
 
@@ -332,7 +453,7 @@ impl Plan {
     }
 
     pub fn submit(&self, input: &Tensor, output: &mut Tensor) -> Result<Submission> {
-        let context = &self.resources.commands.context;
+        let context = &self.work.resources.commands.context;
         input.on(context)?;
         output.on(context)?;
         if input.shape() != self.input || output.shape() != self.output {
@@ -340,33 +461,20 @@ impl Plan {
                 "input and output must match the compiled plan",
             ));
         }
-        let mut previous = self.previous.lock().expect("plan mutex poisoned");
-        if let Some(flight) = &*previous {
-            flight.require_complete()?;
-        }
-        input.input_ready()?;
-        output.output_available()?;
-        self.resources.record(&input.buffer, &output.buffer)?;
-        let value = context.submit(self.resources.commands.cmd)?;
-        context.metrics.compute.fetch_add(1, Relaxed);
-        let flight = Arc::new(Flight {
-            context: context.clone(),
-            value,
-            keepalive: Mutex::new(Some(KeepAlive {
-                _resources: self.resources.clone(),
-                _input: input.buffer.clone(),
-                _output: output.buffer.clone(),
-            })),
-        });
-        *previous = Some(flight.clone());
-        output.state = State::Produced(flight.clone());
-        Ok(Submission(flight))
+        self.work.submit(
+            input,
+            None,
+            output,
+            0..self.work.resources.stages.len(),
+            [0; 8],
+        )
     }
 }
 
 struct KeepAlive {
     _resources: Arc<Resources>,
     _input: Arc<Buffer>,
+    _target: Option<Arc<Buffer>>,
     _output: Arc<Buffer>,
 }
 
@@ -429,7 +537,7 @@ impl Submission {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DeviceOptions, Mlp};
+    use crate::{Batch, DeviceOptions, Mlp, TrainingModel, TrainingPlan};
 
     fn hardware() -> Device {
         let validation = std::env::var_os("VKTENSOR_VALIDATION").is_some();
@@ -642,6 +750,41 @@ mod tests {
         drop(y);
         drop(other_y);
         drop(next);
+        assert_eq!(device.validation_errors(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan GPU"]
+    fn training_pending_step_retains_parameters_and_targets() {
+        let device = hardware();
+        let mut plan =
+            TrainingPlan::new(&device, TrainingModel::Mlp, 1, 1, 1, 1, &[1., 0., 1., 0.]).unwrap();
+        let input = device.upload([1, 1], &[1.]).unwrap();
+        let target = device.upload([1, 1], &[3.]).unwrap();
+        let mut loss = device.empty([1]).unwrap();
+        let mut prediction = device.empty([1, 1]).unwrap();
+        let batch = Batch {
+            start: 0,
+            stride: 1,
+            valid: 1,
+        };
+        let gate = QueueGate::close(&device.0);
+        drop(plan.step(&input, &target, batch, 0.125, &mut loss).unwrap());
+        assert!(matches!(
+            plan.step(&input, &target, batch, 0.125, &mut loss),
+            Err(Error::Busy)
+        ));
+        assert!(matches!(
+            plan.predict(&input, 0, 1, &mut prediction),
+            Err(Error::Busy)
+        ));
+        drop(target);
+        drop(gate);
+        assert_eq!(loss.download().unwrap(), [4.]);
+        drop(plan.predict(&input, 0, 1, &mut prediction).unwrap());
+        drop(input);
+        drop(plan);
+        assert_eq!(prediction.download().unwrap(), [3.5]);
         assert_eq!(device.validation_errors(), 0);
     }
 }

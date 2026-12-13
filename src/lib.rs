@@ -2,11 +2,13 @@ mod device;
 mod model;
 mod plan;
 mod tensor;
+mod training;
 
 pub use device::{Counters, Device, DeviceInfo, DeviceOptions};
 pub use model::{GaussianRbf, Linear, Mlp, RbfNet};
 pub use plan::{Plan, Submission};
 pub use tensor::{Shape, Tensor};
+pub use training::{Batch, TrainingModel, TrainingPlan, WIDTH_FLOOR};
 
 use ash::vk;
 use std::{error, fmt};
@@ -25,6 +27,10 @@ pub enum Error {
     ResourceLimit(&'static str),
     Busy,
     Uninitialized,
+    InvalidTraining(&'static str),
+    NonFiniteTraining {
+        step: u32,
+    },
     Allocation {
         operation: &'static str,
         code: vk::Result,
@@ -51,6 +57,13 @@ impl fmt::Display for Error {
             Self::ResourceLimit(message) => write!(f, "resource limit: {message}"),
             Self::Busy => f.write_str("the previous GPU write or plan submission is still pending"),
             Self::Uninitialized => f.write_str("tensor has not been initialized"),
+            Self::InvalidTraining(message) => {
+                write!(f, "invalid training configuration: {message}")
+            }
+            Self::NonFiniteTraining { step } => write!(
+                f,
+                "non-finite loss, gradient or update at training step {step}"
+            ),
             Self::DeviceLost => f.write_str("Vulkan device lost"),
             Self::Allocation { operation, code }
             | Self::Submission { operation, code }
