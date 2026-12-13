@@ -6,6 +6,10 @@ contract is narrower: fixed-shape forward inference on one GPU. The
 [M1 specification](m1-forward-inference.md) defines its acceptance fixtures,
 tolerances, and steady-state measurement protocol.
 
+**Next milestone (proposed):** [M2 training and comparative benchmarks](m2-training.md)
+specifies GPU backpropagation, real-data learning checks and matched MLP vs
+Gaussian RBF measurements. These are not current release guarantees.
+
 ## Current requirements
 
 | ID | Contract | Verification |

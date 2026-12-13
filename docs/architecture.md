@@ -1,8 +1,9 @@
 # vktensor architecture
 
 **Status:** The [first milestone](specs/m1-forward-inference.md) implements fixed-shape MLP and
-Gaussian RBF inference through Vulkan Compute and `ash`. The broader design
-below (including graphs, optimization, and training) remains proposed.
+Gaussian RBF inference through Vulkan Compute and `ash`. The proposed
+[second milestone](specs/m2-training.md) adds training and comparative
+benchmarks. The broader design below remains proposed.
 See the [crate specification](specs/README.md) for current requirements.
 
 ## Design goal
@@ -209,18 +210,22 @@ silently substitute a CPU implementation.
 
 1. [M1: real Vulkan forward passes](specs/m1-forward-inference.md) for both models, independent CPU
    references and repeated execution with explicit transfers.
-2. Add reusable arenas, tiled GEMM and Gaussian kernels. Measure traffic,
-   peak workspace, GPU time and end-to-end throughput against M1.
-3. Add MSE and SGD, first for the shared linear head, then hidden parameters.
-   Check gradients against FP64 finite differences away from ReLU kinks.
-4. Add resident batching, streamed datasets, stable classification loss,
-   AdamW and evaluation metrics. Test identical sample coverage in both modes.
-5. Add K-means initialization and fixed-feature regression when workloads
-   justify them. Test solver conditioning and center-cache invalidation.
+2. [M2: GPU training and comparative benchmarks](specs/m2-training.md).
+   Verify MSE and SGD against FP64, first for the shared head, then for
+   hidden parameters. Compare MLP, fixed RBF and trainable RBF on generated
+   fixtures, Concrete Strength, Wine Quality and real image reconstruction.
+   Measure held-out error, updates and time to target, and device memory.
+3. M3: add stable classification loss, accuracy metrics and AdamW. Compare
+   on MNIST and Fashion-MNIST. Explore K-means and fixed-feature regression,
+   checking solver conditioning and center-cache invalidation.
+4. M4: add bounded dataset streaming. Verify sample coverage against resident
+   batching and measure throughput on [HIGGS](https://archive.ics.uci.edu/dataset/280/higgs).
+5. M5: explore shared embeddings and bidirectional image-text retrieval.
+6. M6: extend retrieval to synchronized video, audio and subtitles.
 
-Use deterministic Gaussian surfaces and nonlinear regression fixtures before
-external data. Later compare MLP and RBF on [Concrete Strength](https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength)
-and measure streaming throughput on [HIGGS](https://archive.ics.uci.edu/dataset/280/higgs).
+Use measured bottlenecks to prioritize reusable arenas, tiled GEMM and
+Gaussian kernels. Compare traffic, peak workspace, GPU time and end-to-end
+throughput against the corresponding unoptimized plans.
 Record hardware, driver, dimensions, warm-up and data-transfer costs. Do not
 claim cross-vendor validation until measured on each target vendor.
 
