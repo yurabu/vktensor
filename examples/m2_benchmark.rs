@@ -3,8 +3,9 @@ mod data;
 
 use data::{Dataset, Prepared, Rng, encode_rows, invalid};
 use std::{
+    collections::BTreeMap,
     env, fs,
-    io::{self, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -23,6 +24,7 @@ const HELP: &str = "\
 cargo run --release --example m2_benchmark -- --out DIR [datasets] [options]
 Datasets: --synthetic --concrete FILE --wine-red FILE --wine-white FILE --photo FILE
 Options:  --epochs N --seeds N --hidden N --target-fraction F --time-budget-seconds S
+          --resume continues a compatible interrupted output directory
 Default:  synthetic if no dataset is selected, 1000 epochs, 5 seeds, hidden 128
           (Concrete also uses 32 and 512), target fraction 0.8, time budget 1 s.";
 
@@ -34,6 +36,7 @@ struct Settings {
     hidden: Option<usize>,
     target: f64,
     seconds: f64,
+    resume: bool,
 }
 
 impl Settings {
@@ -43,6 +46,7 @@ impl Settings {
         let mut datasets = Vec::new();
         let (mut epochs, mut seeds, mut hidden) = (1000, 5, None);
         let (mut target, mut seconds) = (0.8, 1.);
+        let mut resume = false;
         while let Some(flag) = args.next() {
             let flag = flag.to_str().ok_or_else(|| invalid("non-Unicode flag"))?;
             if flag == "--help" || flag == "-h" {
@@ -51,6 +55,10 @@ impl Settings {
             }
             if flag == "--synthetic" {
                 datasets.extend([("sine", None), ("surface", None)]);
+                continue;
+            }
+            if flag == "--resume" {
+                resume = true;
                 continue;
             }
             let value = args
@@ -103,6 +111,7 @@ impl Settings {
             hidden,
             target,
             seconds,
+            resume,
         }))
     }
 }
@@ -329,7 +338,7 @@ struct Run<'a> {
     prepare_s: f64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Summary {
     rmse: f64,
     baseline: f64,
@@ -602,6 +611,92 @@ impl Run<'_> {
     }
 }
 
+type RunKey = (String, String, usize, u64);
+
+fn completed_runs(path: &Path, epochs: usize) -> Result<BTreeMap<RunKey, Summary>> {
+    let file = BufReader::new(fs::File::open(path)?);
+    let mut completed = BTreeMap::new();
+    for (line_number, line) in file.lines().enumerate() {
+        let line = line?;
+        if line_number == 0 {
+            continue;
+        }
+        let fields: Vec<_> = line.split(',').collect();
+        if fields.len() != 38 {
+            continue;
+        }
+        let batches: usize = fields[6].parse()?;
+        let updates: usize = fields[21].parse()?;
+        if updates != epochs * batches {
+            continue;
+        }
+        let target = if fields[26] == "not reached" {
+            None
+        } else {
+            Some((
+                fields[26].parse()?,
+                fields[27].parse()?,
+                fields[28].parse()?,
+            ))
+        };
+        let key = (
+            fields[0].to_owned(),
+            fields[1].to_owned(),
+            fields[2].parse()?,
+            fields[3].parse()?,
+        );
+        let summary = Summary {
+            resident_seconds: fields[22].parse()?,
+            baseline: fields[33].parse()?,
+            rmse: fields[34].parse()?,
+            target,
+        };
+        if completed.insert(key, summary).is_some() {
+            return Err(invalid("runs.csv contains a duplicate completed run").into());
+        }
+    }
+    Ok(completed)
+}
+
+fn rewrite_completed_csv(
+    path: &Path,
+    header: &str,
+    completed: &BTreeMap<RunKey, Summary>,
+) -> Result<()> {
+    let lines = if path.exists() {
+        BufReader::new(fs::File::open(path)?)
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.ok())
+            .filter(|line| {
+                let fields: Vec<_> = line.splitn(5, ',').collect();
+                fields.len() == 5
+                    && fields[2]
+                        .parse()
+                        .ok()
+                        .zip(fields[3].parse().ok())
+                        .is_some_and(|(hidden, seed)| {
+                            completed.contains_key(&(
+                                fields[0].to_owned(),
+                                fields[1].to_owned(),
+                                hidden,
+                                seed,
+                            ))
+                        })
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut output = BufWriter::new(fs::File::create(path)?);
+    writeln!(output, "{header}")?;
+    for line in lines {
+        writeln!(output, "{line}")?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
 fn stats(values: impl IntoIterator<Item = f64>) -> (f64, f64, f64) {
     let mut values: Vec<_> = values.into_iter().collect();
     if values.is_empty() {
@@ -622,38 +717,59 @@ fn main() -> Result<()> {
     let Some(settings) = Settings::parse()? else {
         return Ok(());
     };
-    fs::create_dir_all(&settings.out)?;
-    let file = |name| -> io::Result<_> {
+    if settings.resume {
+        if !settings.out.is_dir() {
+            return Err(invalid("--resume requires an existing output directory").into());
+        }
+    } else {
+        fs::create_dir(&settings.out)?;
+    }
+    let runs_path = settings.out.join("runs.csv");
+    let completed = if settings.resume {
+        completed_runs(&runs_path, settings.epochs)?
+    } else {
+        BTreeMap::new()
+    };
+    let epochs_header = "dataset,model,hidden,seed,split,epoch,updates,resident_seconds,train_mse,train_rmse,validation_mse,validation_rmse";
+    let trials_header = "dataset,model,hidden,seed,learning_rate,best_validation_rmse,failed_step";
+    if settings.resume {
+        rewrite_completed_csv(&settings.out.join("epochs.csv"), epochs_header, &completed)?;
+        rewrite_completed_csv(&settings.out.join("trials.csv"), trials_header, &completed)?;
+        rewrite_completed_csv(
+            &runs_path,
+            "dataset,model,hidden,seed,split,batch,batches_per_epoch,learning_rate,parameters,trainable,parameter_bytes,gradient_bytes,scratch_bytes,peak_allocated_bytes,uploaded_bytes,downloaded_bytes,initialization_s,upload_s,compile_s,warmup_and_tuning_s,end_to_end_s,updates,resident_s,seconds_per_epoch,samples_per_s,target_rmse,target_epoch,target_updates,target_s,budget_epoch,budget_validation_rmse,selected_epoch,selected_validation_rmse,baseline_test_rmse,test_rmse,test_mae,test_r2,test_psnr",
+            &completed,
+        )?;
+    }
+    let append_file = |name| -> io::Result<_> {
         Ok(BufWriter::new(
             fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
+                .append(true)
+                .create(!settings.resume)
                 .open(settings.out.join(name))?,
         ))
     };
-    let mut epochs = file("epochs.csv")?;
-    let mut runs = file("runs.csv")?;
-    let mut aggregates = file("aggregate.csv")?;
-    let mut failures = file("failures.csv")?;
-    let mut trials = file("trials.csv")?;
-    let mut metadata = file("metadata.txt")?;
-    writeln!(
-        epochs,
-        "dataset,model,hidden,seed,split,epoch,updates,resident_seconds,train_mse,train_rmse,validation_mse,validation_rmse"
-    )?;
-    writeln!(
-        runs,
-        "dataset,model,hidden,seed,split,batch,batches_per_epoch,learning_rate,parameters,trainable,parameter_bytes,gradient_bytes,scratch_bytes,peak_allocated_bytes,uploaded_bytes,downloaded_bytes,initialization_s,upload_s,compile_s,warmup_and_tuning_s,end_to_end_s,updates,resident_s,seconds_per_epoch,samples_per_s,target_rmse,target_epoch,target_updates,target_s,budget_epoch,budget_validation_rmse,selected_epoch,selected_validation_rmse,baseline_test_rmse,test_rmse,test_mae,test_r2,test_psnr"
-    )?;
+    let replace_file =
+        |name| -> io::Result<_> { Ok(BufWriter::new(fs::File::create(settings.out.join(name))?)) };
+    let mut epochs = append_file("epochs.csv")?;
+    let mut runs = append_file("runs.csv")?;
+    let mut aggregates = replace_file("aggregate.csv")?;
+    let mut failures = replace_file("failures.csv")?;
+    let mut trials = append_file("trials.csv")?;
+    let mut metadata = replace_file("metadata.txt")?;
+    if !settings.resume {
+        writeln!(epochs, "{epochs_header}")?;
+        writeln!(
+            runs,
+            "dataset,model,hidden,seed,split,batch,batches_per_epoch,learning_rate,parameters,trainable,parameter_bytes,gradient_bytes,scratch_bytes,peak_allocated_bytes,uploaded_bytes,downloaded_bytes,initialization_s,upload_s,compile_s,warmup_and_tuning_s,end_to_end_s,updates,resident_s,seconds_per_epoch,samples_per_s,target_rmse,target_epoch,target_updates,target_s,budget_epoch,budget_validation_rmse,selected_epoch,selected_validation_rmse,baseline_test_rmse,test_rmse,test_mae,test_r2,test_psnr"
+        )?;
+        writeln!(trials, "{trials_header}")?;
+    }
     writeln!(
         aggregates,
         "dataset,model,hidden,completed,attempted,test_rmse_mean,test_rmse_sd,test_rmse_median,baseline_test_rmse_median,resident_seconds_mean,resident_seconds_sd,reached_target,target_seconds_mean,target_seconds_sd,target_updates_mean,target_updates_sd"
     )?;
     writeln!(failures, "dataset,model,hidden,seed,error")?;
-    writeln!(
-        trials,
-        "dataset,model,hidden,seed,learning_rate,best_validation_rmse,failed_step"
-    )?;
 
     let validation = env::var_os("VKTENSOR_VALIDATION").is_some();
     let device = Device::new(DeviceOptions {
@@ -756,6 +872,12 @@ fn main() -> Result<()> {
             for (kind, model) in MODELS {
                 let mut complete = Vec::new();
                 for (seed, split, prepare_s) in &seeds {
+                    let key = ((*name).to_owned(), model.to_owned(), h, *seed);
+                    if let Some(summary) = completed.get(&key).copied() {
+                        println!("{name}/{model}/h{h}/seed{seed}: already complete");
+                        complete.push(summary);
+                        continue;
+                    }
                     let run = Run {
                         settings: &settings,
                         data: &data,
@@ -865,5 +987,39 @@ mod tests {
                 assert!(visited.into_iter().all(|count| count == 1));
             }
         }
+    }
+
+    #[test]
+    fn resume_keeps_only_complete_run_rows() {
+        let root = env::temp_dir().join(format!(
+            "vktensor-m2-resume-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let run_header = "dataset,model,hidden,seed,split,batch,batches_per_epoch,learning_rate,parameters,trainable,parameter_bytes,gradient_bytes,scratch_bytes,peak_allocated_bytes,uploaded_bytes,downloaded_bytes,initialization_s,upload_s,compile_s,warmup_and_tuning_s,end_to_end_s,updates,resident_s,seconds_per_epoch,samples_per_s,target_rmse,target_epoch,target_updates,target_s,budget_epoch,budget_validation_rmse,selected_epoch,selected_validation_rmse,baseline_test_rmse,test_rmse,test_mae,test_r2,test_psnr";
+        let complete = "sine,mlp,128,0,abc,256,2,0.01,1,1,4,4,4,4,0,0,0,0,0,0,1,20,2,0.1,1,0.5,1,2,0.1,1,0.4,1,0.3,1,0.2,0.1,0.9,";
+        let incomplete = "sine,fixed-rbf,128,0,abc,256,2,0.01,1,1,4,4,4,4,0,0,0,0,0,0,1,18,2,0.1,1,0.5,1,2,0.1,1,0.4,1,0.3,1,0.2,0.1,0.9,";
+        fs::write(
+            root.join("runs.csv"),
+            format!("{run_header}\n{complete}\n{incomplete}\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("epochs.csv"),
+            "header\nsine,mlp,128,0,rest\nsine,fixed-rbf,128,0,rest\nsine,\n",
+        )
+        .unwrap();
+        let completed = completed_runs(&root.join("runs.csv"), 10).unwrap();
+        assert_eq!(completed.len(), 1);
+        rewrite_completed_csv(&root.join("epochs.csv"), "header", &completed).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("epochs.csv")).unwrap(),
+            "header\nsine,mlp,128,0,rest\n"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

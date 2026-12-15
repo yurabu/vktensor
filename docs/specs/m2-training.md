@@ -249,38 +249,61 @@ cargo run --release --example m2_benchmark -- --out .\target\m2-results `
 Add `--epochs 20 --seeds 1 --hidden 128` for a smoke run, not acceptance.
 With no dataset flags, the runner uses the generated sine and surface.
 Use `--target-fraction` and `--time-budget-seconds` to declare alternatives
-to the default `0.8` target fraction and `1 s` resident time budget.
+to the default `0.8` target fraction and `1 s` resident time budget. If a
+run is interrupted, repeat the same command with `--resume`. The runner
+keeps only runs with the expected total update count, removes partial
+epoch and trial rows, and rebuilds aggregate and metadata files. Do not
+change datasets or settings when resuming.
 
 ## Hardware evidence
 
-The M2 implementation on top of `bbe0957` was tested on an Intel Arc Pro B50
+The M2 implementation on top of `4beccff` was tested on an Intel Arc Pro B50
 (driver `101.9175`, Vulkan `1.4.359`). With Khronos synchronization validation
 enabled, all M1 and M2 hardware tests passed, including finite differences
-for the MLP and Gaussian feature parameters, masked tails, pending submissions, numerical failure
-handling, and 100 resident updates per model. The latter had no tensor
+for the MLP and Gaussian feature parameters, masked tails, pending submissions,
+numerical failure handling, and 100 resident updates per model. The latter had no tensor
 transfers, memory allocations, pipeline creations, inter-kernel host waits,
 or device-wide idle calls in the measured region. This is not cross-vendor
 validation.
 
-A release comparison on Concrete used 128 hidden units or centers, batch
-size 32, 120 epochs, and five paired seeds. Validation layers were disabled
-for timing. The common per-split validation target was 80% of the
-training-mean predictor's validation RMSE. All 15 runs reached it.
+The full release comparison used 1,000 epochs and five paired seeds.
+Validation layers were disabled for timing. It completed 120 runs, 120,120
+epoch rows, 360 tuning trials, 24 aggregate groups, and 126 PPM artifacts
+without a recorded failure. Each aggregate contains all five attempted
+runs. The common per-split validation target was 80% of the training-mean
+predictor's validation RMSE.
 
-| Model | Median test RMSE (MPa) | Mean updates to target | Mean resident time to target | Mean resident time, 120 epochs |
+The following values are `MLP / fixed RBF / trainable RBF`. RMSE is the
+median held-out result; resident seconds are the mean for 1,000 epochs.
+
+| Dataset (`H=M=128`) | Baseline RMSE | Test RMSE | Resident seconds | Runs reaching target |
 |---|---:|---:|---:|---:|
-| MLP | 6.30 | 36.8 | 31.8 ms | 2.81 s |
-| Fixed RBF | 9.28 | 73.6 | 33.0 ms | 1.27 s |
-| Trainable RBF | 8.97 | 73.6 | 74.1 ms | 3.02 s |
+| Sine | 0.7011 | 0.0174 / 0.0073 / **0.0021** | 12.48 / **8.80** / 14.16 | 5 / 5 / 5 |
+| Surface | 0.2154 | 0.0248 / 0.0080 / **0.0013** | 51.60 / **36.87** / 41.49 | 5 / 5 / 5 |
+| Concrete (MPa) | 17.0181 | **6.0522** / 8.4460 / 7.6305 | 25.02 / **10.39** / 24.96 | 5 / 5 / 5 |
+| Wine Red | 0.8103 | 0.6613 / **0.6531** / 0.6577 | 30.89 / **17.33** / 31.72 | 4 / 4 / 4 |
+| Wine White | 0.8969 | 0.7255 / 0.7280 / **0.7177** | 67.85 / **52.23** / 78.19 | 3 / 2 / 4 |
+| Photograph | 0.2049 | 0.1250 / 0.1136 / **0.1101** | 16.71 / **12.85** / 20.89 | 5 / 5 / 5 |
 
-The training-mean baseline had median test RMSE of 17.02 MPa. The MLP
-had the lowest test error on this configuration; fixed RBF had the
-shortest total resident time. These are shortened-run observations,
-not the full 1,000-epoch benchmark matrix or a performance guarantee.
+Concrete also exercised the required size sweep:
 
-A separate 20-epoch smoke run completed all three models on sine, surface,
-Concrete, both Wine variants, and a 64 x 64 downsample of NASA photograph
-[AS11-40-5903](https://images.nasa.gov/details/as11-40-5903). A one-seed,
-1,000-epoch run on a 16 x 16 downsample verified all four image checkpoint
-exports. Held-out PSNR for that run was 17.87 dB (MLP), 17.81 dB (fixed
-RBF), and 18.26 dB (trainable RBF).
+| Units or centers | MLP RMSE | Fixed RBF RMSE | Trainable RBF RMSE |
+|---:|---:|---:|---:|
+| 32 | **7.004** | 9.600 | 8.294 |
+| 128 | **6.052** | 8.446 | 7.630 |
+| 512 | **6.875** | 8.059 | 7.807 |
+
+The photograph was a 64 x 64 downsample of NASA
+[AS11-40-5903](https://images.nasa.gov/details/as11-40-5903).
+All epoch 1, 10, 100, and 1,000 reconstruction and error-map exports were
+present. Median held-out PSNR was 18.06 dB (MLP), 18.90 dB (fixed RBF),
+and 19.16 dB (trainable RBF).
+
+The raw reports are under `target/m2-acceptance/`. SHA-256:
+
+- `runs.csv`: `AB3D0B8956392B0192386045F582C0CC0750FCB499E3B905004C6DD1F4AA6104`
+- `epochs.csv`: `680D2AD6C64B4C77F5609E2F0D8F1C8EDADFFE0306F417C38E4C413A0FE81F03`
+- `aggregate.csv`: `C63AEDEB22D92F26B5D06779B738BCD9D8A439D70641EC3EEB91778CA20C0263`
+- `metadata.txt`: `99AC27AC043F6D9EA152048057ABBF960B599D48E6255B401783DCCB474B118F`
+
+These are single-device observations, not performance guarantees.

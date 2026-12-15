@@ -70,6 +70,10 @@ Try a short, synthetic comparison without downloading any datasets:
 cargo run --release --example m2_benchmark -- --out .\target\m2-demo --synthetic --epochs 20 --seeds 1
 ```
 
+Add `--resume` with the same arguments to continue an interrupted benchmark.
+The runner retains complete runs, removes partial epoch/trial rows, and
+rebuilds aggregate and metadata outputs.
+
 See the [M2 specification](docs/specs/m2-training.md#running-the-checks) for
 real-data inputs, report columns, and GPU correctness checks.
 
