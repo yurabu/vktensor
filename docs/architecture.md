@@ -8,12 +8,15 @@ adds classification, AdamW and checkpointed training.
 [M4](specs/m4-scalable-training.md) adds a public training workflow,
 single-slot streaming and optional K-means++ initialization. The M4
 reference benchmarks passed on Intel Arc Pro B50; release is deferred.
-Graph compilation and later milestones remain proposed.
+The [M5 plan](specs/m5-gpu-resident-execution.md) targets lower CPU
+submission and synchronization overhead. Later milestones remain proposed.
 See the [crate specification](specs/README.md) for current requirements.
 
 ## Design goal
 
-Keep model state on the GPU across repeated operations. Upload datasets once
+Prioritize GPU-local processing and measured reductions in data movement
+and host synchronization over general-purpose model support. Keep model
+state on the GPU across repeated operations. Upload datasets once
 when they fit the memory budget; otherwise stream them through bounded buffers.
 Support both multilayer perceptrons (MLPs) and Gaussian radial basis function
 (RBF) networks without making either one the execution model. Both transform
@@ -78,7 +81,8 @@ A = max(Z, 0)
 Y = A @ W2 + b2       W2[H,O], b2[O]
 ```
 
-The current MLP has one hidden block. Stacking blocks is proposed for M5.
+The current MLP has one hidden block. Deeper networks are a possible
+future workload, not a prerequisite for execution optimization.
 For an affine layer with upstream gradient `G`, use `dW = X^T @ G`,
 `db = row_sum(G)` (sum over batch), and
 `dX = G @ W^T`. The ReLU derivative is zero at and below zero. Use transpose
@@ -227,9 +231,15 @@ It does not silently change the batch size, execution mode, or device.
    initialization. Verified MNIST accuracy gates, full HIGGS processing
    and restart, memory limits, and throughput against resident execution.
    Release timing remains separate.
-5. M5: explore multi-layer networks and reusable model composition.
-6. M6: explore shared embeddings and bidirectional image-text retrieval.
-7. M7: extend retrieval to synchronized video, audio and subtitles.
+5. [M5: GPU-resident execution](specs/m5-gpu-resident-execution.md).
+   Reuse recorded work across ordered updates, keep batch state and
+   reductions on the GPU, and synchronize at explicit reporting boundaries.
+6. M6: optimize compute kernels and memory reuse based on M5 measurements.
+7. M7: overlap bounded streaming, preprocessing and transfers with compute
+   where paired measurements justify the additional buffering.
+8. M8: demonstrate a real GPU-local processing workload and stabilize
+   the runtime. Multimedia retrieval is a possible demonstration, not a
+   requirement for a general-purpose framework.
 
 Use measured bottlenecks to prioritize reusable arenas, tiled GEMM and
 Gaussian kernels. Compare traffic, peak workspace, GPU time and end-to-end

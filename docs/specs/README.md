@@ -1,8 +1,8 @@
 # vktensor crate specification
 
-The goal is a general-purpose Rust neural-network library for high-volume,
-high-throughput workloads that keep data in GPU-local memory. The current
-contract is narrower: fixed-shape inference and training on one GPU. The
+The goal is high-throughput Vulkan neural-network execution in Rust with
+GPU-local processing, minimal host-device transfers and few host waits.
+The current contract is fixed-shape inference and training on one GPU. The
 [M1 specification](m1-forward-inference.md) defines its acceptance fixtures,
 tolerances, and steady-state measurement protocol.
 
@@ -17,6 +17,10 @@ verified Iris and Concrete workflows.
 [M4 scalable training and practical usability](m4-scalable-training.md)
 defines the public training workflow, bounded streaming, MNIST
 classification and full HIGGS processing. Release is deferred.
+
+[M5 GPU-resident execution plan](m5-gpu-resident-execution.md) proposes
+multi-update submissions, device-side scheduling and compact metrics.
+Its acceptance targets are not current runtime guarantees.
 
 ## Current requirements
 
