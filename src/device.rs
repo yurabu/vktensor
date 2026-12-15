@@ -108,6 +108,7 @@ pub(crate) struct Context {
     pub max_buffer_size: u64,
     live_allocations: Mutex<Allocations>,
     pub family: u32,
+    pub timestamp_bits: u32,
     pub timeline: vk::Semaphore,
     queue: vk::Queue,
     submitted: Mutex<u64>,
@@ -247,10 +248,17 @@ impl Device {
                 .iter()
                 .position(|q| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE))
             {
-                candidates.push((score, index, physical, props, family as u32));
+                candidates.push((
+                    score,
+                    index,
+                    physical,
+                    props,
+                    family as u32,
+                    families[family].timestamp_valid_bits,
+                ));
             }
         }
-        let (_, _, physical, props, family) = candidates.into_iter()
+        let (_, _, physical, props, family, timestamp_bits) = candidates.into_iter()
             .max_by_key(|&(score, index, ..)| (score, std::cmp::Reverse(index)))
             .ok_or_else(|| Error::Unsupported(format!(
                 "no eligible GPU (selected index {:?}); require Vulkan 1.3, a compute queue, timeline semaphores, synchronization2 and M1 kernel limits",
@@ -308,6 +316,7 @@ impl Device {
             max_buffer_size: maintenance4.max_buffer_size,
             live_allocations: Mutex::new(Allocations::default()),
             family,
+            timestamp_bits,
             timeline: vk::Semaphore::null(),
             queue,
             submitted: Mutex::new(0),

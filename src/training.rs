@@ -52,8 +52,8 @@ impl Default for AdamW {
 
 /// Validated, resident unsigned class indices. Only the device can construct these.
 pub struct ClassTargets {
-    classes: usize,
-    tensor: Tensor,
+    pub(crate) classes: usize,
+    pub(crate) tensor: Tensor,
 }
 
 impl Device {
@@ -139,6 +139,97 @@ fn sum(sizes: &[usize]) -> Result<usize> {
     })
 }
 
+pub(crate) struct Arena {
+    pub(crate) shape: Shape,
+    pub(crate) parameters: usize,
+    pub(crate) trainable: usize,
+    moments_start: usize,
+    gradient_rows: usize,
+    gradient_cols: usize,
+}
+
+impl Arena {
+    pub(crate) fn layout(
+        device: &Device,
+        model: TrainingModel,
+        batch: usize,
+        inputs: usize,
+        hidden: usize,
+        outputs: usize,
+        optimizer: Optimizer,
+    ) -> Result<Self> {
+        let (parameters, trainable) = counts(model, inputs, hidden, outputs)?;
+        let x = Shape::new(&[batch, inputs])?.len();
+        let y = Shape::new(&[batch, outputs])?.len();
+        let features = Shape::new(&[batch, hidden])?.len();
+        let moments_start = sum(&[parameters, parameters, 2, x, y, features, y, features])?;
+        let len = match optimizer {
+            Optimizer::Sgd => moments_start,
+            Optimizer::AdamW(_) => sum(&[
+                moments_start,
+                trainable,
+                trainable,
+                trainable,
+                trainable,
+                trainable,
+            ])?,
+        };
+        let shape = Shape::new(&[len])?;
+        if shape.bytes() > u64::from(device.0.limits.max_storage_buffer_range)
+            || shape.bytes() > device.0.max_buffer_size
+            || shape.bytes() > device.0.max_allocation_size
+        {
+            return Err(Error::ResourceLimit(
+                "training arena exceeds Vulkan storage limits",
+            ));
+        }
+        let gradient_cols = parameters.min(256);
+        let gradient_rows = parameters.div_ceil(gradient_cols);
+        let limits = device.0.limits.max_compute_work_group_count;
+        let tile = crate::device::TILE as usize;
+        if inputs
+            .max(hidden)
+            .max(outputs)
+            .max(gradient_cols)
+            .div_ceil(tile)
+            > limits[0] as usize
+            || batch.max(gradient_rows).div_ceil(tile) > limits[1] as usize
+        {
+            return Err(Error::ResourceLimit(
+                "dispatch exceeds maxComputeWorkGroupCount",
+            ));
+        }
+        Ok(Self {
+            shape,
+            parameters,
+            trainable,
+            moments_start,
+            gradient_rows,
+            gradient_cols,
+        })
+    }
+}
+
+fn counts(
+    model: TrainingModel,
+    inputs: usize,
+    hidden: usize,
+    outputs: usize,
+) -> Result<(usize, usize)> {
+    let prefix = sum(&[Shape::new(&[inputs, hidden])?.len(), hidden])?;
+    let head = sum(&[Shape::new(&[hidden, outputs])?.len(), outputs])?;
+    let count = sum(&[prefix, head])?;
+    Shape::new(&[count])?;
+    Ok((
+        count,
+        if model == TrainingModel::FixedRbf {
+            head
+        } else {
+            count
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_model(
     model: TrainingModel,
@@ -153,10 +244,7 @@ fn validate_model(
     Shape::new(&[batch_size, inputs])?;
     Shape::new(&[batch_size, outputs])?;
     Shape::new(&[batch_size, hidden])?;
-    let weights = Shape::new(&[inputs, hidden])?.len();
-    let prefix = sum(&[weights, hidden])?;
-    let count = sum(&[prefix, Shape::new(&[hidden, outputs])?.len(), outputs])?;
-    Shape::new(&[count])?;
+    let (count, trainable) = counts(model, inputs, hidden, outputs)?;
     if parameters.len() != count {
         return Err(Error::Shape(
             "packed training parameter count does not match model dimensions",
@@ -181,6 +269,8 @@ fn validate_model(
         return Err(Error::InvalidTraining("invalid AdamW hyperparameters"));
     }
     if model == TrainingModel::FixedRbf {
+        let weights = inputs * hidden;
+        let prefix = weights + hidden;
         for (index, &sigma) in parameters[weights..prefix].iter().enumerate() {
             let inverse = (0.5 / f64::from(sigma).powi(2)) as f32;
             if sigma <= 0.0 || inverse <= 0.0 || !inverse.is_finite() {
@@ -188,14 +278,7 @@ fn validate_model(
             }
         }
     }
-    Ok((
-        count,
-        if model == TrainingModel::FixedRbf {
-            count - prefix
-        } else {
-            count
-        },
-    ))
+    Ok((count, trainable))
 }
 
 /// Gather `valid` rows from a resident dataset, wrapping at its end.
@@ -224,6 +307,14 @@ pub struct TrainingPlan {
 }
 
 impl TrainingPlan {
+    pub(crate) fn enable_timing(&mut self) -> Result<()> {
+        self.work.enable_timing()
+    }
+
+    pub(crate) fn elapsed(&self) -> Result<Option<f64>> {
+        self.work.elapsed()
+    }
+
     /// Compile one fixed-shape training and prediction plan.
     ///
     /// Parameters are packed as hidden weights `[D,H]` and bias `[H]` for
@@ -303,45 +394,20 @@ impl TrainingPlan {
         let (parameter_count, trainable_count) = validate_model(
             model, batch_size, inputs, hidden, outputs, parameters, loss, optimizer,
         )?;
-        let x = Shape::new(&[batch_size, inputs])?.len();
-        let y = Shape::new(&[batch_size, outputs])?.len();
-        let features = Shape::new(&[batch_size, hidden])?.len();
-        let moments_start = sum(&[
-            parameter_count,
-            parameter_count,
-            2,
-            x,
-            y,
-            features,
-            y,
-            features,
-        ])?;
+        let Arena {
+            shape: arena_shape,
+            moments_start,
+            gradient_rows,
+            gradient_cols,
+            ..
+        } = Arena::layout(
+            device, model, batch_size, inputs, hidden, outputs, optimizer,
+        )?;
         let adam = match optimizer {
             Optimizer::Sgd => None,
             Optimizer::AdamW(a) => Some(a),
         };
-        let arena_len = if adam.is_some() {
-            sum(&[
-                moments_start,
-                trainable_count,
-                trainable_count,
-                trainable_count,
-                trainable_count,
-                trainable_count,
-            ])?
-        } else {
-            moments_start
-        };
-        let arena_shape = Shape::new(&[arena_len])?;
-        if arena_shape.bytes() > u64::from(device.0.limits.max_storage_buffer_range)
-            || arena_shape.bytes() > device.0.max_buffer_size
-            || arena_shape.bytes() > device.0.max_allocation_size
-        {
-            return Err(Error::ResourceLimit(
-                "training arena exceeds Vulkan storage limits",
-            ));
-        }
-        let mut initial = vec![0.0; arena_len];
+        let mut initial = vec![0.0; arena_shape.len()];
         initial[..parameter_count].copy_from_slice(parameters);
         if let Some(state) = state.filter(|_| adam.is_some()) {
             let middle = moments_start + trainable_count;
@@ -377,8 +443,6 @@ impl TrainingPlan {
                 &arena,
             )
         };
-        let gradient_cols = parameter_count.min(256);
-        let gradient_rows = parameter_count.div_ceil(gradient_cols);
         let mut stages = vec![
             stage(0, batch_size, inputs.max(outputs)),
             stage(1, batch_size, hidden),
@@ -586,6 +650,17 @@ impl TrainingPlan {
         self.work.wait()?;
         let status = 2 * self.parameter_count;
         let words = self.arena.download_range(status..status + 2)?;
+        Self::check_status(&words)
+    }
+
+    pub(crate) fn check_with_staging(&self, staging: &mut crate::tensor::Staging) -> Result<()> {
+        self.work.wait()?;
+        let mut words = [0.0; 2];
+        staging.read(&self.arena, 2 * self.parameter_count, &mut words)?;
+        Self::check_status(&words)
+    }
+
+    fn check_status(words: &[f32]) -> Result<()> {
         let step = words[0] as u32 | ((words[1] as u32) << 16);
         if step == 0 {
             Ok(())

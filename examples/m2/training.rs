@@ -1,4 +1,4 @@
-use crate::m2_data::{Dataset, Partition, Rng};
+use crate::m2_data::{Dataset, Partition, Rng, initialization};
 use vktensor::{Batch, TrainingModel, WIDTH_FLOOR};
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
@@ -49,43 +49,22 @@ pub fn initial_with_width_floor(
     let mut rng = Rng(seed ^ 0x32bc3342);
     let mut p = Vec::new();
     if model == TrainingModel::Mlp {
-        p.extend((0..data.d * h).map(|_| rng.normal() * (2. / data.d as f32).sqrt()));
         p.resize((data.d + 1) * h, 0.);
+        initialization::hidden(&mut p[..data.d * h], data.d, seed);
     } else {
         for _ in 0..h {
             let row = rng.index(train.ids.len());
             p.extend_from_slice(&train.x[row * data.d..(row + 1) * data.d]);
         }
-        let mut widths: Vec<_> = p
-            .chunks_exact(data.d)
-            .map(|a| {
-                let closest = p
-                    .chunks_exact(data.d)
-                    .map(|b| {
-                        a.iter()
-                            .zip(b)
-                            .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
-                            .sum::<f64>()
-                    })
-                    .filter(|&d| d > 0.)
-                    .fold(f64::INFINITY, f64::min);
-                if closest.is_finite() {
-                    (2. * closest.sqrt()).max(f64::from(min_sigma)) as f32
-                } else {
-                    1_f32.max(min_sigma)
-                }
-            })
-            .collect();
-        if model == TrainingModel::TrainableRbf {
-            for value in &mut widths {
-                let effective = f64::from(*value - WIDTH_FLOOR);
-                *value = (effective + (-(-effective).exp_m1()).ln()) as f32;
-            }
-        }
+        let widths = initialization::widths(
+            &p,
+            data.d,
+            min_sigma,
+            (model == TrainingModel::TrainableRbf).then_some(WIDTH_FLOOR),
+            1.,
+        );
         p.extend(widths);
     }
-    let mut head = Rng(seed ^ 0x86d143aa);
-    p.extend((0..h * data.o).map(|_| head.normal() * (1. / h as f32).sqrt()));
-    p.resize(p.len() + data.o, 0.);
+    initialization::head(&mut p, h, data.o, seed);
     p
 }

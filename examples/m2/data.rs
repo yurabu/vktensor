@@ -4,41 +4,11 @@ pub fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
-pub struct Rng(pub u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^ (z >> 31)
-    }
-
-    pub fn index(&mut self, n: usize) -> usize {
-        let bound = n as u64;
-        let cutoff = bound.wrapping_neg() % bound;
-        loop {
-            let value = self.next();
-            if value >= cutoff {
-                return (value % bound) as usize;
-            }
-        }
-    }
-
-    pub fn normal(&mut self) -> f32 {
-        let unit = |bits: u64| ((bits >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
-        let u = unit(self.next());
-        let v = unit(self.next());
-        ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32
-    }
-
-    pub fn shuffle(&mut self, rows: &mut [impl Sized]) {
-        for i in (1..rows.len()).rev() {
-            rows.swap(i, self.index(i + 1));
-        }
-    }
-}
+#[path = "../../src/random.rs"]
+mod random;
+pub use random::Rng;
+#[path = "../../src/initialization.rs"]
+pub mod initialization;
 
 pub fn checksum(bytes: impl IntoIterator<Item = u8>) -> u64 {
     bytes.into_iter().fold(0xcbf29ce484222325, |h, b| {

@@ -118,12 +118,14 @@ struct Resources {
     layout: vk::PipelineLayout,
     descriptors: vk::DescriptorPool,
     pipelines: [vk::Pipeline; 4],
+    timestamps: vk::QueryPool,
 }
 
 impl Drop for Resources {
     fn drop(&mut self) {
         let raw = &self.commands.context.raw;
         unsafe {
+            raw.destroy_query_pool(self.timestamps, None);
             for pipeline in self.pipelines {
                 raw.destroy_pipeline(pipeline, None);
             }
@@ -145,6 +147,7 @@ impl Resources {
             layout: vk::PipelineLayout::null(),
             descriptors: vk::DescriptorPool::null(),
             pipelines: [vk::Pipeline::null(); 4],
+            timestamps: vk::QueryPool::null(),
         };
         let raw = &context.raw;
         let bindings: [_; 4] = std::array::from_fn(|i| {
@@ -215,6 +218,17 @@ impl Resources {
         let context = &self.commands.context;
         let cmd = self.commands.cmd;
         self.commands.begin()?;
+        if self.timestamps != vk::QueryPool::null() {
+            unsafe {
+                context.raw.cmd_reset_query_pool(cmd, self.timestamps, 0, 2);
+                context.raw.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    self.timestamps,
+                    0,
+                );
+            }
+        }
         // Cover accesses from earlier submissions on this queue, including buffer reuse
         // by a different plan and transfers outside the forward pass.
         context.barrier(cmd, ALL_GPU_ACCESS, COMPUTE_ACCESS);
@@ -283,6 +297,16 @@ impl Resources {
                 context.barrier(cmd, COMPUTE_ACCESS, COMPUTE_ACCESS);
             }
         }
+        if self.timestamps != vk::QueryPool::null() {
+            unsafe {
+                context.raw.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                    self.timestamps,
+                    1,
+                );
+            }
+        }
         self.commands.end()
     }
 }
@@ -335,6 +359,43 @@ pub(crate) struct Work {
 }
 
 impl Work {
+    pub(crate) fn enable_timing(&mut self) -> Result<()> {
+        let resources = Arc::get_mut(&mut self.resources).ok_or(Error::Busy)?;
+        let ctx = &resources.commands.context;
+        if ctx.timestamp_bits != 0 && resources.timestamps == vk::QueryPool::null() {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2);
+            resources.timestamps = unsafe { ctx.raw.create_query_pool(&info, None) }
+                .map_err(|e| Error::vulkan("create timestamp pool", e))?;
+        }
+        Ok(())
+    }
+
+    /// Read after the one active submission has completed, before reusing its slot.
+    pub(crate) fn elapsed(&self) -> Result<Option<f64>> {
+        let pool = self.resources.timestamps;
+        if pool == vk::QueryPool::null() {
+            return Ok(None);
+        }
+        let ctx = &self.resources.commands.context;
+        let mut ticks = [0_u64; 2];
+        unsafe {
+            ctx.raw.get_query_pool_results(
+                pool,
+                0,
+                &mut ticks,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        }
+        .map_err(|e| Error::vulkan("read timestamp pool", e))?;
+        let mask = u64::MAX >> (64 - ctx.timestamp_bits);
+        let delta = ticks[1].wrapping_sub(ticks[0]) & mask;
+        Ok(Some(
+            delta as f64 * f64::from(ctx.limits.timestamp_period) * 1e-9,
+        ))
+    }
+
     pub(crate) fn stage_count(&self) -> usize {
         self.resources.stages.len()
     }

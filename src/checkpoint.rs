@@ -47,6 +47,10 @@
 //! Visit rows by `(start + offset * stride) % rows`, masking the final
 //! batch's tail. Dataset and split identities are workflow-supplied; the
 //! caller must compare them against its dataset and split before resuming.
+//!
+//! Order version 4 is reserved for the M4 workflow. Its split identity
+//! binds the source split to the mode, chunk size, shuffle policy and
+//! patience. The patience counter is `next_epoch - 1 - best.epoch`.
 
 use crate::{AdamW, Loss, Optimizer, Shape, TrainingModel, TrainingState};
 use std::{
@@ -64,6 +68,7 @@ const TRAILER_BYTES: usize = 4;
 
 /// Shuffle algorithm supported by this checkpoint version.
 pub const SHUFFLE_VERSION: u32 = 1;
+pub(crate) const WORKFLOW_ORDER: u32 = 4;
 
 /// Output preprocessing in the model's output order.
 #[derive(Clone, Debug)]
@@ -219,7 +224,7 @@ impl Checkpoint {
                 "invalid or incompatible target preprocessing",
             ));
         }
-        if self.shuffle_version != SHUFFLE_VERSION
+        if !matches!(self.shuffle_version, SHUFFLE_VERSION | WORKFLOW_ORDER)
             || !self.learning_rate.is_finite()
             || self.learning_rate <= 0.0
             || !self.best.score.is_finite()

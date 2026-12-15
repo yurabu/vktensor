@@ -1,9 +1,14 @@
 pub mod checkpoint;
+pub mod dataset;
 mod device;
+mod initialization;
 mod model;
 mod plan;
+mod random;
 mod tensor;
 mod training;
+mod transfer;
+pub mod workflow;
 
 pub use device::{Counters, Device, DeviceInfo, DeviceOptions};
 pub use model::{GaussianRbf, Linear, Mlp, RbfNet};
@@ -21,6 +26,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
 pub enum Error {
+    Data(String),
     Loader(String),
     Unsupported(String),
     Shape(&'static str),
@@ -53,6 +59,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Data(message) => write!(f, "data error: {message}"),
             Self::Loader(message) => write!(f, "Vulkan loader: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported Vulkan configuration: {message}"),
             Self::Shape(message) => write!(f, "invalid shape: {message}"),

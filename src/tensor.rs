@@ -74,19 +74,33 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
+    fn storage_usage() -> vk::BufferUsageFlags {
+        vk::BufferUsageFlags::STORAGE_BUFFER | Staging::usage()
+    }
+
     pub fn storage(context: &Arc<Context>, shape: Shape) -> Result<Arc<Self>> {
-        if shape.bytes() > u64::from(context.limits.max_storage_buffer_range) {
-            return Err(Error::ResourceLimit("tensor exceeds maxStorageBufferRange"));
-        }
         Ok(Arc::new(Self::new(
             context,
             shape.bytes(),
-            vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::TRANSFER_SRC
-                | vk::BufferUsageFlags::TRANSFER_DST,
+            Self::storage_usage(),
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::empty(),
         )?))
+    }
+
+    pub(crate) fn storage_bytes(context: &Arc<Context>, shape: Shape) -> Result<usize> {
+        let (_, bytes, _) = Self::requirements(
+            context,
+            shape.bytes(),
+            Self::storage_usage(),
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        )?;
+        Ok(bytes as usize)
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.allocation_bytes as usize
     }
 
     fn new(
@@ -96,6 +110,31 @@ impl Buffer {
         required: vk::MemoryPropertyFlags,
         preferred: vk::MemoryPropertyFlags,
     ) -> Result<Self> {
+        let (mut buffer, size, index) =
+            Self::requirements(context, bytes, usage, required, preferred)?;
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(index);
+        buffer.memory = context.allocate(&allocate)?;
+        buffer.allocation_bytes = size;
+        unsafe { context.raw.bind_buffer_memory(buffer.raw, buffer.memory, 0) }
+            .map_err(|e| Error::vulkan("bind buffer memory", e))?;
+        Ok(buffer)
+    }
+
+    // Query the exact padded allocation without allocating or binding memory.
+    fn requirements(
+        context: &Arc<Context>,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+    ) -> Result<(Self, u64, u32)> {
+        if usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER)
+            && bytes > u64::from(context.limits.max_storage_buffer_range)
+        {
+            return Err(Error::ResourceLimit("tensor exceeds maxStorageBufferRange"));
+        }
         if bytes > context.max_buffer_size || bytes > context.max_allocation_size {
             return Err(Error::ResourceLimit(
                 "requested buffer exceeds Vulkan buffer or allocation limits",
@@ -113,6 +152,11 @@ impl Buffer {
             coherent: false,
         };
         let needs = unsafe { context.raw.get_buffer_memory_requirements(raw) };
+        if usize::try_from(needs.size).is_err() {
+            return Err(Error::ResourceLimit(
+                "allocation size exceeds address limits",
+            ));
+        }
         if needs.size > context.max_allocation_size {
             return Err(Error::ResourceLimit(
                 "buffer exceeds maxMemoryAllocationSize",
@@ -135,14 +179,7 @@ impl Buffer {
         buffer.coherent = kind
             .property_flags
             .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(needs.size)
-            .memory_type_index(index as u32);
-        buffer.memory = context.allocate(&allocate)?;
-        buffer.allocation_bytes = needs.size;
-        unsafe { context.raw.bind_buffer_memory(raw, buffer.memory, 0) }
-            .map_err(|e| Error::vulkan("bind buffer memory", e))?;
-        Ok(buffer)
+        Ok((buffer, needs.size, index as u32))
     }
 
     fn staging(context: &Arc<Context>, bytes: u64, usage: vk::BufferUsageFlags) -> Result<Self> {
@@ -222,8 +259,26 @@ fn copy_region(
     src_offset: u64,
     bytes: u64,
 ) -> Result<()> {
+    submit_copy(
+        &mut Some(Commands::new(&src.context)?),
+        src,
+        dst,
+        download,
+        src_offset,
+        bytes,
+    )
+}
+
+fn submit_copy(
+    slot: &mut Option<Commands>,
+    src: &Arc<Buffer>,
+    dst: &Arc<Buffer>,
+    download: bool,
+    src_offset: u64,
+    bytes: u64,
+) -> Result<()> {
     let context = &src.context;
-    let commands = Commands::new(context)?;
+    let commands = slot.as_ref().ok_or(Error::Busy)?;
     commands.begin()?;
     let cmd = commands.cmd;
     context.barrier(
@@ -265,9 +320,110 @@ fn copy_region(
         && !matches!(error, Error::DeviceLost)
     {
         // A failed wait is not evidence that the queue has stopped using these handles.
-        std::mem::forget((commands, src.clone(), dst.clone()));
+        std::mem::forget((slot.take(), src.clone(), dst.clone()));
     }
     result
+}
+
+/// One synchronous staging allocation shared by uploads and readbacks.
+pub(crate) struct Staging {
+    commands: Option<Commands>,
+    buffer: Arc<Buffer>,
+}
+
+impl Staging {
+    fn usage() -> vk::BufferUsageFlags {
+        vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST
+    }
+
+    pub(crate) fn estimate(device: &Device, bytes: u64) -> Result<usize> {
+        let (_, size, _) = Buffer::requirements(
+            &device.0,
+            bytes,
+            Self::usage(),
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+            vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        Ok(size as usize)
+    }
+
+    pub(crate) fn new(device: &Device, bytes: u64) -> Result<Self> {
+        Ok(Self {
+            commands: Some(Commands::new(&device.0)?),
+            buffer: Arc::new(Buffer::staging(&device.0, bytes, Self::usage())?),
+        })
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.buffer.allocated_bytes()
+    }
+
+    pub(crate) fn upload(&mut self, dst: &mut Tensor, values: &[f32], labels: bool) -> Result<()> {
+        dst.on(&self.buffer.context)?;
+        dst.output_available()?;
+        let bytes = size_of_val(values) as u64;
+        if bytes == 0 || bytes > self.buffer.bytes || bytes > dst.buffer.bytes {
+            return Err(Error::Shape("upload must fit the transfer slot"));
+        }
+        if self.commands.is_none() {
+            return Err(Error::Busy);
+        }
+        {
+            let mapped = self.buffer.map()?;
+            if labels {
+                for (i, &label) in values.iter().enumerate() {
+                    unsafe { mapped.data.cast::<u32>().add(i).write(label as u32) };
+                }
+            } else {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        values.as_ptr(),
+                        mapped.data.cast::<f32>(),
+                        values.len(),
+                    )
+                };
+            }
+            mapped.sync(true)?;
+        }
+        dst.state = State::Empty;
+        submit_copy(
+            &mut self.commands,
+            &self.buffer,
+            &dst.buffer,
+            false,
+            0,
+            bytes,
+        )?;
+        dst.state = State::Ready;
+        Ok(())
+    }
+
+    pub(crate) fn read(&mut self, src: &Tensor, offset: usize, dst: &mut [f32]) -> Result<()> {
+        src.on(&self.buffer.context)?;
+        let bytes = size_of_val(dst) as u64;
+        if dst.is_empty()
+            || bytes > self.buffer.bytes
+            || offset > src.shape.len()
+            || dst.len() > src.shape.len() - offset
+        {
+            return Err(Error::Shape(
+                "readback must fit the transfer slot and tensor",
+            ));
+        }
+        src.wait_ready()?;
+        submit_copy(
+            &mut self.commands,
+            &src.buffer,
+            &self.buffer,
+            true,
+            (offset * size_of::<f32>()) as u64,
+            bytes,
+        )?;
+        let mapped = self.buffer.map()?;
+        mapped.sync(false)?;
+        unsafe { ptr::copy_nonoverlapping(mapped.data.cast::<f32>(), dst.as_mut_ptr(), dst.len()) };
+        Ok(())
+    }
 }
 
 pub struct Tensor {
@@ -313,17 +469,21 @@ impl Tensor {
         self.download_range(0..self.shape.len())
     }
 
+    fn wait_ready(&self) -> Result<()> {
+        match &self.state {
+            State::Empty => Err(Error::Uninitialized),
+            State::Ready => Ok(()),
+            State::Produced(flight) => flight.wait(),
+        }
+    }
+
     pub(crate) fn download_range(&self, range: std::ops::Range<usize>) -> Result<Vec<f32>> {
         if range.is_empty() || range.end > self.shape.len() {
             return Err(Error::Shape(
                 "download range must be nonempty and inside the tensor",
             ));
         }
-        match &self.state {
-            State::Empty => return Err(Error::Uninitialized),
-            State::Ready => {}
-            State::Produced(flight) => flight.wait()?,
-        }
+        self.wait_ready()?;
         let bytes = (range.len() * size_of::<f32>()) as u64;
         let staging = Arc::new(Buffer::staging(
             &self.buffer.context,

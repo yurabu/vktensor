@@ -5,7 +5,8 @@ FP32 tensors. It uses the Vulkan compute API through the `ash` Rust bindings.
 The current release supports two fixed-shape models: a one-hidden-layer MLP
 with ReLU and a Gaussian radial basis function (RBF) network with a linear
 output. Both accept caller-supplied parameters for inference. A fixed-shape
-training plan fits either model on Vulkan with mean squared error and SGD.
+training plan fits either model on Vulkan with MSE or multiclass cross-entropy
+and SGD or AdamW.
 
 ## Getting started
 
@@ -88,6 +89,25 @@ checkpoint without the training dataset.
 ```powershell
 cargo run --release --example m3 -- train --dataset smoke --out .\target\m3-demo --epochs 10
 ```
+
+## Bounded training
+
+Use the [M4 workflow](examples/m4/README.md) to train on numeric CSV or
+in-memory rows, estimate buffer sizes, and resume from a completed epoch.
+The model and optimizer stay on the GPU. Streaming reuses a single upload
+slot; `--shuffle` shuffles within chunks, not across the full dataset.
+
+```powershell
+cargo run --release --example m4 -- train --dataset smoke --chunk 7 --shuffle --batch 8 --epochs 4 --no-test --out .\target\m4-demo
+cargo run --release --example m4 -- resume --dataset smoke --chunk 7 --shuffle --batch 8 --epochs 10 --out .\target\m4-demo
+```
+
+For Rust applications, construct a [dataset](src/dataset.rs) and use
+[Config](src/workflow.rs) to estimate memory, fit and evaluate a model.
+[Predictor](src/workflow/prediction.rs) accepts raw features and emits
+predictions one row at a time without needing the original dataset.
+See the [M4 specification](docs/specs/m4-scalable-training.md) for the
+MNIST pilot and HIGGS evidence. Release is deferred.
 
 ## Verification and documentation
 

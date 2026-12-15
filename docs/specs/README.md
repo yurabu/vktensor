@@ -14,6 +14,10 @@ measurements. Its evidence section distinguishes observed results from acceptanc
 defines multiclass cross-entropy, AdamW, the checkpoint contract and the
 verified Iris and Concrete workflows.
 
+[M4 scalable training and practical usability](m4-scalable-training.md)
+defines the public training workflow, bounded streaming, MNIST
+classification and full HIGGS processing. Release is deferred.
+
 ## Current requirements
 
 | ID | Contract | Verification |
@@ -27,8 +31,8 @@ verified Iris and Concrete workflows.
 
 ## Limits of the current claims
 
-Resident inference and fixed-shape training are implemented; arbitrary graphs,
-dynamic shapes, and dataset streaming are not. M1 records a validated Intel Arc Pro
+Resident inference, fixed-shape training and bounded dataset streaming are
+implemented; arbitrary graphs and dynamic shapes are not. M1 records a validated Intel Arc Pro
 B50 run, not cross-vendor certification or a minimum throughput guarantee.
 Before accepting a high-volume or performance milestone, specify the model
 dimensions, batch count, peak memory budget, reference GPU and driver,
