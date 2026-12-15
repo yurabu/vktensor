@@ -2,13 +2,17 @@
 
 The goal is a general-purpose Rust neural-network library for high-volume,
 high-throughput workloads that keep data in GPU-local memory. The current
-contract is narrower: fixed-shape inference and MSE/SGD training on one GPU. The
+contract is narrower: fixed-shape inference and training on one GPU. The
 [M1 specification](m1-forward-inference.md) defines its acceptance fixtures,
 tolerances, and steady-state measurement protocol.
 
 [M2 training and comparative benchmarks](m2-training.md) defines GPU
 backpropagation, real-data learning checks, and matched MLP vs Gaussian RBF
 measurements. Its evidence section distinguishes observed results from acceptance targets.
+
+[M3 classification, AdamW and resumable training](m3-classification-and-checkpoints.md)
+defines multiclass cross-entropy, AdamW, the checkpoint contract and the
+verified Iris and Concrete workflows.
 
 ## Current requirements
 

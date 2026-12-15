@@ -265,7 +265,7 @@ pub struct Scale {
 }
 
 impl Scale {
-    fn fit(rows: &[usize], value: impl Fn(usize) -> f64) -> Self {
+    pub fn fit(rows: &[usize], value: impl Fn(usize) -> f64) -> Self {
         let mean = rows.iter().map(|&i| value(i)).sum::<f64>() / rows.len() as f64;
         let sd = (rows.iter().map(|&i| (value(i) - mean).powi(2)).sum::<f64>() / rows.len() as f64)
             .sqrt();
@@ -278,7 +278,7 @@ impl Scale {
         }
     }
 
-    fn encode(self, v: f32) -> f32 {
+    pub fn encode(self, v: f32) -> f32 {
         ((f64::from(v) - self.mean) / self.sd) as f32
     }
 

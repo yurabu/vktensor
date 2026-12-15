@@ -77,6 +77,18 @@ rebuilds aggregate and metadata outputs.
 See the [M2 specification](docs/specs/m2-training.md#running-the-checks) for
 real-data inputs, report columns, and GPU correctness checks.
 
+## Classification and checkpointing
+
+The [M3 workflow](docs/specs/m3-classification-and-checkpoints.md) adds
+multiclass cross-entropy, AdamW, classification metrics, and versioned
+checkpoints for the same three model configurations. The command-line
+example can train, resume at an epoch boundary, and predict from a
+checkpoint without the training dataset.
+
+```powershell
+cargo run --release --example m3 -- train --dataset smoke --out .\target\m3-demo --epochs 10
+```
+
 ## Verification and documentation
 
 - `cargo test --lib` builds the crate and runs host tests without a Vulkan runtime.

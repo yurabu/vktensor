@@ -16,6 +16,188 @@ pub enum TrainingModel {
     TrainableRbf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loss {
+    /// Mean squared error over the valid rows and all output columns.
+    Mse,
+    /// Multiclass cross-entropy over valid rows; predictions remain raw logits.
+    CrossEntropy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Optimizer {
+    Sgd,
+    AdamW(AdamW),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdamW {
+    pub beta1: f32,
+    pub beta2: f32,
+    pub epsilon: f32,
+    /// Decoupled decay for linear weight matrices only.
+    pub decay: f32,
+}
+
+impl Default for AdamW {
+    fn default() -> Self {
+        Self {
+            beta1: 0.9,
+            beta2: 0.999,
+            epsilon: 1e-8,
+            decay: 0.01,
+        }
+    }
+}
+
+/// Validated, resident unsigned class indices. Only the device can construct these.
+pub struct ClassTargets {
+    classes: usize,
+    tensor: Tensor,
+}
+
+impl Device {
+    pub fn upload_class_targets(&self, classes: usize, labels: &[u32]) -> Result<ClassTargets> {
+        if !(2..=u32::MAX as usize).contains(&classes)
+            || labels.iter().any(|&label| label as usize >= classes)
+        {
+            return Err(Error::InvalidTraining(
+                "class indices must be in range for at least two classes",
+            ));
+        }
+        // The transfer copies bits unchanged; the shader reads this binding as uint.
+        let bits: Vec<_> = labels.iter().copied().map(f32::from_bits).collect();
+        Ok(ClassTargets {
+            classes,
+            tensor: self.upload([labels.len()], &bits)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainingState {
+    pub model: TrainingModel,
+    pub batch_size: usize,
+    pub inputs: usize,
+    pub hidden: usize,
+    pub outputs: usize,
+    pub loss: Loss,
+    pub optimizer: Optimizer,
+    pub parameters: Vec<f32>,
+    /// In packed trainable-parameter order; empty for SGD.
+    pub first_moments: Vec<f32>,
+    /// In packed trainable-parameter order; empty for SGD.
+    pub second_moments: Vec<f32>,
+    pub updates: u32,
+}
+
+impl TrainingState {
+    pub fn validate(&self) -> Result<()> {
+        let (count, trainable) = validate_model(
+            self.model,
+            self.batch_size,
+            self.inputs,
+            self.hidden,
+            self.outputs,
+            &self.parameters,
+            self.loss,
+            self.optimizer,
+        )?;
+        debug_assert_eq!(count, self.parameters.len());
+        let expected = if matches!(self.optimizer, Optimizer::AdamW(_)) {
+            trainable
+        } else {
+            0
+        };
+        if self.first_moments.len() != expected
+            || self.second_moments.len() != expected
+            || self.first_moments.iter().any(|v| !v.is_finite())
+            || self
+                .second_moments
+                .iter()
+                .any(|v| !v.is_finite() || *v < 0.)
+            || (self.updates == 0
+                && self
+                    .first_moments
+                    .iter()
+                    .chain(&self.second_moments)
+                    .any(|&v| v != 0.))
+        {
+            return Err(Error::InvalidTraining(
+                "invalid checkpoint optimizer moments",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn sum(sizes: &[usize]) -> Result<usize> {
+    sizes.iter().try_fold(0usize, |total, size| {
+        total
+            .checked_add(*size)
+            .ok_or(Error::ResourceLimit("training arena size overflows"))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_model(
+    model: TrainingModel,
+    batch_size: usize,
+    inputs: usize,
+    hidden: usize,
+    outputs: usize,
+    parameters: &[f32],
+    loss: Loss,
+    optimizer: Optimizer,
+) -> Result<(usize, usize)> {
+    Shape::new(&[batch_size, inputs])?;
+    Shape::new(&[batch_size, outputs])?;
+    Shape::new(&[batch_size, hidden])?;
+    let weights = Shape::new(&[inputs, hidden])?.len();
+    let prefix = sum(&[weights, hidden])?;
+    let count = sum(&[prefix, Shape::new(&[hidden, outputs])?.len(), outputs])?;
+    Shape::new(&[count])?;
+    if parameters.len() != count {
+        return Err(Error::Shape(
+            "packed training parameter count does not match model dimensions",
+        ));
+    }
+    if parameters.iter().any(|v| !v.is_finite()) {
+        return Err(Error::InvalidTraining("parameters must be finite"));
+    }
+    if loss == Loss::CrossEntropy && outputs < 2 {
+        return Err(Error::InvalidTraining(
+            "classification requires at least two classes",
+        ));
+    }
+    if let Optimizer::AdamW(a) = optimizer
+        && (!(0. ..1.).contains(&a.beta1)
+            || !(0. ..1.).contains(&a.beta2)
+            || !a.epsilon.is_finite()
+            || a.epsilon <= 0.
+            || !a.decay.is_finite()
+            || a.decay < 0.)
+    {
+        return Err(Error::InvalidTraining("invalid AdamW hyperparameters"));
+    }
+    if model == TrainingModel::FixedRbf {
+        for (index, &sigma) in parameters[weights..prefix].iter().enumerate() {
+            let inverse = (0.5 / f64::from(sigma).powi(2)) as f32;
+            if sigma <= 0.0 || inverse <= 0.0 || !inverse.is_finite() {
+                return Err(Error::InvalidWidth { index });
+            }
+        }
+    }
+    Ok((
+        count,
+        if model == TrainingModel::FixedRbf {
+            count - prefix
+        } else {
+            count
+        },
+    ))
+}
+
 /// Gather `valid` rows from a resident dataset, wrapping at its end.
 /// Row `i` is `(start + i * stride) % dataset_rows`.
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +212,12 @@ pub struct TrainingPlan {
     arena: Tensor,
     batch_size: usize,
     inputs: usize,
+    hidden: usize,
     outputs: usize,
+    model: TrainingModel,
+    loss: Loss,
+    optimizer: Optimizer,
+    moments_start: usize,
     parameter_count: usize,
     trainable_count: usize,
     iterations: u32,
@@ -51,21 +238,75 @@ impl TrainingPlan {
         outputs: usize,
         parameters: &[f32],
     ) -> Result<Self> {
-        let hidden_weights = Shape::new(&[inputs, hidden])?.len();
-        let head_weights = Shape::new(&[hidden, outputs])?.len();
+        Self::with_options(
+            device,
+            model,
+            batch_size,
+            inputs,
+            hidden,
+            outputs,
+            parameters,
+            Loss::Mse,
+            Optimizer::Sgd,
+        )
+    }
+
+    /// Compile with an explicit loss and optimizer, using the same parameter
+    /// layout as [`Self::new`]. AdamW starts with zero moments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_options(
+        device: &Device,
+        model: TrainingModel,
+        batch_size: usize,
+        inputs: usize,
+        hidden: usize,
+        outputs: usize,
+        parameters: &[f32],
+        loss: Loss,
+        optimizer: Optimizer,
+    ) -> Result<Self> {
+        Self::build(
+            device, model, batch_size, inputs, hidden, outputs, parameters, loss, optimizer, None,
+        )
+    }
+
+    /// Recreate a plan from validated parameters and optimizer state.
+    pub fn from_state(device: &Device, state: &TrainingState) -> Result<Self> {
+        state.validate()?;
+        Self::build(
+            device,
+            state.model,
+            state.batch_size,
+            state.inputs,
+            state.hidden,
+            state.outputs,
+            &state.parameters,
+            state.loss,
+            state.optimizer,
+            Some(state),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        device: &Device,
+        model: TrainingModel,
+        batch_size: usize,
+        inputs: usize,
+        hidden: usize,
+        outputs: usize,
+        parameters: &[f32],
+        loss: Loss,
+        optimizer: Optimizer,
+        state: Option<&TrainingState>,
+    ) -> Result<Self> {
+        let (parameter_count, trainable_count) = validate_model(
+            model, batch_size, inputs, hidden, outputs, parameters, loss, optimizer,
+        )?;
         let x = Shape::new(&[batch_size, inputs])?.len();
         let y = Shape::new(&[batch_size, outputs])?.len();
         let features = Shape::new(&[batch_size, hidden])?.len();
-        let sum = |sizes: &[usize]| {
-            sizes.iter().try_fold(0usize, |total, size| {
-                total
-                    .checked_add(*size)
-                    .ok_or(Error::ResourceLimit("training arena size overflows"))
-            })
-        };
-        let prefix = sum(&[hidden_weights, hidden])?;
-        let parameter_count = sum(&[prefix, head_weights, outputs])?;
-        let arena_len = sum(&[
+        let moments_start = sum(&[
             parameter_count,
             parameter_count,
             2,
@@ -75,23 +316,23 @@ impl TrainingPlan {
             y,
             features,
         ])?;
+        let adam = match optimizer {
+            Optimizer::Sgd => None,
+            Optimizer::AdamW(a) => Some(a),
+        };
+        let arena_len = if adam.is_some() {
+            sum(&[
+                moments_start,
+                trainable_count,
+                trainable_count,
+                trainable_count,
+                trainable_count,
+                trainable_count,
+            ])?
+        } else {
+            moments_start
+        };
         let arena_shape = Shape::new(&[arena_len])?;
-        if parameters.len() != parameter_count {
-            return Err(Error::Shape(
-                "packed training parameter count does not match model dimensions",
-            ));
-        }
-        if parameters.iter().any(|x| !x.is_finite()) {
-            return Err(Error::InvalidTraining("parameters must be finite"));
-        }
-        if model == TrainingModel::FixedRbf {
-            for (index, &sigma) in parameters[hidden_weights..prefix].iter().enumerate() {
-                let inverse = (0.5 / f64::from(sigma).powi(2)) as f32;
-                if sigma <= 0.0 || inverse <= 0.0 || !inverse.is_finite() {
-                    return Err(Error::InvalidWidth { index });
-                }
-            }
-        }
         if arena_shape.bytes() > u64::from(device.0.limits.max_storage_buffer_range)
             || arena_shape.bytes() > device.0.max_buffer_size
             || arena_shape.bytes() > device.0.max_allocation_size
@@ -102,7 +343,15 @@ impl TrainingPlan {
         }
         let mut initial = vec![0.0; arena_len];
         initial[..parameter_count].copy_from_slice(parameters);
+        if let Some(state) = state.filter(|_| adam.is_some()) {
+            let middle = moments_start + trainable_count;
+            initial[moments_start..middle].copy_from_slice(&state.first_moments);
+            initial[middle..middle + trainable_count].copy_from_slice(&state.second_moments);
+        }
         let arena = device.upload(arena_shape, &initial)?;
+        let values = adam
+            .map(|a| [a.beta1, a.beta2, a.epsilon, a.decay].map(f32::to_bits))
+            .unwrap_or([0; 4]);
         let stage = |op, rows, cols| {
             Dispatch::training(
                 rows,
@@ -118,6 +367,12 @@ impl TrainingPlan {
                         TrainingModel::FixedRbf => 1,
                         TrainingModel::TrainableRbf => 2,
                     },
+                    u32::from(loss == Loss::CrossEntropy),
+                    u32::from(adam.is_some()),
+                    values[0],
+                    values[1],
+                    values[2],
+                    values[3],
                 ],
                 &arena,
             )
@@ -129,27 +384,31 @@ impl TrainingPlan {
             stage(1, batch_size, hidden),
             stage(2, batch_size, outputs),
         ];
+        if loss == Loss::CrossEntropy {
+            stages.push(stage(7, batch_size, 1));
+        }
         if model != TrainingModel::FixedRbf {
             stages.push(stage(3, batch_size, hidden));
         }
-        stages.extend([
-            stage(4, gradient_rows, gradient_cols),
-            stage(5, 1, 1),
-            stage(6, gradient_rows, gradient_cols),
-        ]);
+        stages.push(stage(4, gradient_rows, gradient_cols));
+        if adam.is_some() {
+            stages.push(stage(8, gradient_rows, gradient_cols));
+        }
+        stages.extend([stage(5, 1, 1), stage(6, gradient_rows, gradient_cols)]);
         Ok(Self {
             work: Work::new(device, None, stages)?,
             arena,
             batch_size,
             inputs,
+            hidden,
             outputs,
+            model,
+            loss,
+            optimizer,
+            moments_start,
             parameter_count,
-            trainable_count: if model == TrainingModel::FixedRbf {
-                parameter_count - prefix
-            } else {
-                parameter_count
-            },
-            iterations: 0,
+            trainable_count,
+            iterations: state.map_or(0, |s| s.updates),
         })
     }
 
@@ -168,10 +427,19 @@ impl TrainingPlan {
 
     /// Logical scratch bytes, excluding the dataset, parameters and gradients.
     pub fn scratch_bytes(&self) -> u64 {
-        self.arena.shape().bytes() - 2 * self.gradient_bytes()
+        self.arena.shape().bytes() - 2 * self.gradient_bytes() - self.optimizer_bytes()
     }
 
-    /// Submit one SGD update. `loss` is a `[1]` destination for the pre-update MSE.
+    /// Logical bytes used by persistent optimizer moments, excluding scratch.
+    pub fn optimizer_bytes(&self) -> u64 {
+        if matches!(self.optimizer, Optimizer::AdamW(_)) {
+            self.trainable_count as u64 * 8
+        } else {
+            0
+        }
+    }
+
+    /// Submit one regression update. `loss` is a `[1]` destination for the pre-update MSE.
     /// Use [`Self::check_finite`] at an explicit reporting boundary to detect rejected updates.
     pub fn step(
         &mut self,
@@ -181,6 +449,11 @@ impl TrainingPlan {
         learning_rate: f32,
         loss: &mut Tensor,
     ) -> Result<Submission> {
+        if self.loss != Loss::Mse {
+            return Err(Error::InvalidTraining(
+                "cross-entropy requires class index targets",
+            ));
+        }
         let (rows, cols) = input.shape().matrix()?;
         if cols != self.inputs
             || targets.shape().as_ref() != [rows, self.outputs]
@@ -190,6 +463,44 @@ impl TrainingPlan {
                 "training inputs, targets or loss do not match the plan",
             ));
         }
+        self.update(input, targets, batch, learning_rate, loss, rows)
+    }
+
+    /// Submit one classification update with a `[1]` destination for the pre-update loss.
+    pub fn step_classes(
+        &mut self,
+        input: &Tensor,
+        targets: &ClassTargets,
+        batch: Batch,
+        learning_rate: f32,
+        loss: &mut Tensor,
+    ) -> Result<Submission> {
+        if self.loss != Loss::CrossEntropy || targets.classes != self.outputs {
+            return Err(Error::InvalidTraining(
+                "class targets do not match the compiled classification loss",
+            ));
+        }
+        let (rows, cols) = input.shape().matrix()?;
+        if cols != self.inputs
+            || targets.tensor.shape().as_ref() != [rows]
+            || loss.shape().as_ref() != [1]
+        {
+            return Err(Error::Shape(
+                "classification inputs, class targets or loss do not match the plan",
+            ));
+        }
+        self.update(input, &targets.tensor, batch, learning_rate, loss, rows)
+    }
+
+    fn update(
+        &mut self,
+        input: &Tensor,
+        targets: &Tensor,
+        batch: Batch,
+        learning_rate: f32,
+        loss: &mut Tensor,
+        rows: usize,
+    ) -> Result<Submission> {
         if !learning_rate.is_finite() || learning_rate <= 0.0 {
             return Err(Error::InvalidTraining(
                 "learning rate must be finite and positive",
@@ -213,6 +524,11 @@ impl TrainingPlan {
             .iterations
             .checked_add(1)
             .ok_or(Error::ResourceLimit("training step counter exhausted"))?;
+        let correction = |beta: f32| (1.0 - f64::from(beta).powf(f64::from(step))) as f32;
+        let corrections = match self.optimizer {
+            Optimizer::Sgd => [0; 2],
+            Optimizer::AdamW(a) => [correction(a.beta1).to_bits(), correction(a.beta2).to_bits()],
+        };
         let submission = self.work.submit(
             input,
             Some(targets),
@@ -227,6 +543,8 @@ impl TrainingPlan {
                 step & 0xffff,
                 step >> 16,
                 1,
+                corrections[0],
+                corrections[1],
             ],
         )?;
         self.iterations = step;
@@ -258,7 +576,7 @@ impl TrainingPlan {
             None,
             output,
             0..3,
-            [start as u32, 1, rows as u32, valid as u32, 0, 0, 0, 0],
+            [start as u32, 1, rows as u32, valid as u32, 0, 0, 0, 0, 0, 0],
         )
     }
 
@@ -280,6 +598,34 @@ impl TrainingPlan {
     pub fn parameters(&self) -> Result<Vec<f32>> {
         self.check_finite()?;
         self.arena.download_range(0..self.parameter_count)
+    }
+
+    /// Wait for pending work and download a completed, finite training state.
+    pub fn state(&self) -> Result<TrainingState> {
+        let parameters = self.parameters()?;
+        let (first_moments, second_moments) = if self.optimizer_bytes() != 0 {
+            let middle = self.moments_start + self.trainable_count;
+            (
+                self.arena.download_range(self.moments_start..middle)?,
+                self.arena
+                    .download_range(middle..middle + self.trainable_count)?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(TrainingState {
+            model: self.model,
+            batch_size: self.batch_size,
+            inputs: self.inputs,
+            hidden: self.hidden,
+            outputs: self.outputs,
+            loss: self.loss,
+            optimizer: self.optimizer,
+            parameters,
+            first_moments,
+            second_moments,
+            updates: self.iterations,
+        })
     }
 }
 

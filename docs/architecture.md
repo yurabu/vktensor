@@ -3,8 +3,9 @@
 **Status:** The [first milestone](specs/m1-forward-inference.md) implements fixed-shape MLP and
 Gaussian RBF inference through Vulkan Compute and `ash`. The
 [second milestone](specs/m2-training.md) adds fixed-shape MSE/SGD training
-and comparative benchmarks. Graph compilation and the later milestones
-remain proposed.
+and comparative benchmarks. [M3](specs/m3-classification-and-checkpoints.md)
+adds classification, AdamW and checkpointed training. Graph compilation
+and later milestones remain proposed.
 See the [crate specification](specs/README.md) for current requirements.
 
 ## Design goal
@@ -216,9 +217,10 @@ silently substitute a CPU implementation.
    hidden parameters. Compare MLP, fixed RBF and trainable RBF on generated
    fixtures, Concrete Strength, Wine Quality and real image reconstruction.
    Measure held-out error, updates and time to target, and device memory.
-3. M3: add stable classification loss, accuracy metrics and AdamW. Compare
-   on MNIST and Fashion-MNIST. Explore K-means and fixed-feature regression,
-   checking solver conditioning and center-cache invalidation.
+3. [M3: classification, AdamW and resumable training](specs/m3-classification-and-checkpoints.md).
+   Compare SGD and AdamW on Iris and Concrete Strength. Verify checkpoint
+   reload for prediction and training continuation. Defer MNIST, Fashion-MNIST,
+   K-means and fixed-feature regression until after this workflow is verified.
 4. M4: add bounded dataset streaming. Verify sample coverage against resident
    batching and measure throughput on [HIGGS](https://archive.ics.uci.edu/dataset/280/higgs).
 5. M5: explore shared embeddings and bidirectional image-text retrieval.

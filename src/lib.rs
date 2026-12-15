@@ -1,3 +1,4 @@
+pub mod checkpoint;
 mod device;
 mod model;
 mod plan;
@@ -8,7 +9,10 @@ pub use device::{Counters, Device, DeviceInfo, DeviceOptions};
 pub use model::{GaussianRbf, Linear, Mlp, RbfNet};
 pub use plan::{Plan, Submission};
 pub use tensor::{Shape, Tensor};
-pub use training::{Batch, TrainingModel, TrainingPlan, WIDTH_FLOOR};
+pub use training::{
+    AdamW, Batch, ClassTargets, Loss, Optimizer, TrainingModel, TrainingPlan, TrainingState,
+    WIDTH_FLOOR,
+};
 
 use ash::vk;
 use std::{error, fmt};

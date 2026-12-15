@@ -2,7 +2,7 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Input { float X[]; };
-layout(set = 0, binding = 1, std430) readonly buffer Targets { float T[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Targets { uint T[]; };
 layout(set = 0, binding = 2, std430) buffer Arena { float A[]; };
 layout(set = 0, binding = 3, std430) buffer Output { float Y[]; };
 
@@ -13,6 +13,12 @@ layout(push_constant) uniform Constants {
     uint o;
     uint b;
     uint model;
+    uint classes;
+    uint adam;
+    uint beta1;
+    uint beta2;
+    uint epsilon;
+    uint decay;
     uint start;
     uint stride;
     uint rows;
@@ -21,6 +27,8 @@ layout(push_constant) uniform Constants {
     uint stepLow;
     uint stepHigh;
     uint training;
+    uint correction1;
+    uint correction2;
 } p;
 
 float sigmaAt(uint j, uint bias) {
@@ -36,6 +44,24 @@ float difference(uint xBase, uint i, uint j, uint k) {
 
 bool finite(float v) { return !isnan(v) && !isinf(v); }
 
+vec3 candidate(uint index, uint bias, uint head, uint headBias, uint count, uint moments) {
+    float grad = A[count + index];
+    float rate = uintBitsToFloat(p.rate);
+    if (p.adam == 0u) { return vec3(A[index] - rate * grad, 0.0, 0.0); }
+    uint first = p.model == 1u ? head : 0u;
+    uint n = count - first;
+    uint slot = moments + index - first;
+    float b1 = uintBitsToFloat(p.beta1);
+    float b2 = uintBitsToFloat(p.beta2);
+    float m = b1 * A[slot] + (1.0 - b1) * grad;
+    float v = b2 * A[slot + n] + (1.0 - b2) * grad * grad;
+    float mHat = m / uintBitsToFloat(p.correction1);
+    float root = sqrt(v) / sqrt(uintBitsToFloat(p.correction2));
+    bool decay = (p.model == 0u && index < bias) || (index >= head && index < headBias);
+    float weight = decay ? A[index] * (1.0 - rate * uintBitsToFloat(p.decay)) : A[index];
+    return vec3(weight - rate * mHat / (root + uintBitsToFloat(p.epsilon)), m, v);
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.y;
     uint j = gl_GlobalInvocationID.x;
@@ -49,12 +75,20 @@ void main() {
     uint feature = tBase + p.b * p.o;
     uint outputBase = feature + p.b * p.h;
     uint hiddenGrad = outputBase + p.b * p.o;
+    uint moments = hiddenGrad + p.b * p.h;
+    uint first = p.model == 1u ? head : 0u;
+    uint n = count - first;
+    uint candidates = moments + 2u * n;
 
     if (p.op == 0u) {
         if (i >= p.valid) { return; }
         uint row = (p.start + i * p.stride) % p.rows;
         if (j < p.d) { A[xBase + i * p.d + j] = X[row * p.d + j]; }
-        if (p.training != 0u && j < p.o) { A[tBase + i * p.o + j] = T[row * p.o + j]; }
+        if (p.training != 0u) {
+            if (p.classes == 0u && j < p.o) {
+                A[tBase + i * p.o + j] = uintBitsToFloat(T[row * p.o + j]);
+            }
+        }
     } else if (p.op == 1u) {
         if (i >= p.valid || j >= p.h) { return; }
         float value = 0.0;
@@ -83,7 +117,7 @@ void main() {
             }
         }
         if (p.training != 0u && i < p.valid) {
-            A[outputBase + i * p.o + j] = value - A[tBase + i * p.o + j];
+            A[outputBase + i * p.o + j] = p.classes == 0u ? value - A[tBase + i * p.o + j] : value;
         } else if (p.training == 0u) {
             Y[i * p.o + j] = value;
         }
@@ -145,19 +179,30 @@ void main() {
                 sum *= (raw >= 0.0 ? 1.0 : z) / (1.0 + z);
             }
         }
-        A[count + index] = sum * (2.0 / float(p.valid * p.o));
+        A[count + index] = p.classes == 0u ? sum * (2.0 / float(p.valid * p.o)) : sum;
     } else if (p.op == 5u) {
         if (i != 0u || j != 0u) { return; }
         float loss = 0.0;
-        for (uint k = 0u; k < p.valid * p.o; ++k) {
-            float e = A[outputBase + k];
-            loss += e * e;
+        if (p.classes == 0u) {
+            for (uint k = 0u; k < p.valid * p.o; ++k) {
+                float e = A[outputBase + k];
+                loss += e * e;
+            }
+            loss /= float(p.valid * p.o);
+        } else {
+            for (uint k = 0u; k < p.valid; ++k) { loss += A[tBase + k * p.o]; }
+            loss /= float(p.valid);
         }
-        loss /= float(p.valid * p.o);
         bool ok = finite(loss);
-        for (uint k = p.model == 1u ? head : 0u; k < count && ok; ++k) {
+        for (uint k = first; k < count && ok; ++k) {
             float grad = A[count + k];
-            ok = finite(grad) && finite(A[k] - uintBitsToFloat(p.rate) * grad);
+            if (p.adam == 0u) {
+                ok = finite(grad) && finite(candidate(k, bias, head, headBias, count, moments).x);
+            } else {
+                uint slot = candidates + k - first;
+                ok = finite(grad) && finite(A[slot]) && finite(A[slot + n])
+                    && finite(A[slot + 2u * n]) && A[slot + 2u * n] >= 0.0;
+            }
         }
         if (!ok && A[status] == 0.0 && A[status + 1u] == 0.0) {
             A[status] = float(p.stepLow);
@@ -169,8 +214,43 @@ void main() {
         uint width = min(count, 256u);
         if (j >= width) { return; }
         uint index = i * width + j;
-        if (index < count && (p.model != 1u || index >= head)) {
-            A[index] -= uintBitsToFloat(p.rate) * A[count + index];
+        if (index < count && index >= first) {
+            if (p.adam == 0u) {
+                A[index] = candidate(index, bias, head, headBias, count, moments).x;
+            } else {
+                uint slot = index - first;
+                A[index] = A[candidates + slot];
+                A[moments + slot] = A[candidates + n + slot];
+                A[moments + n + slot] = A[candidates + 2u * n + slot];
+            }
+        }
+    } else if (p.op == 7u) {
+        if (i >= p.valid || j != 0u) { return; }
+        uint base = outputBase + i * p.o;
+        uint label = T[(p.start + i * p.stride) % p.rows];
+        float largest = A[base];
+        bool ok = true;
+        for (uint k = 0u; k < p.o; ++k) {
+            float value = A[base + k];
+            ok = ok && finite(value);
+            largest = max(largest, value);
+        }
+        float sum = 0.0;
+        for (uint k = 0u; k < p.o; ++k) { sum += exp(A[base + k] - largest); }
+        A[tBase + i * p.o] = ok ? log(sum) - (A[base + label] - largest) : uintBitsToFloat(0x7fc00000u);
+        for (uint k = 0u; k < p.o; ++k) {
+            A[base + k] = (exp(A[base + k] - largest) / sum - (k == label ? 1.0 : 0.0)) / float(p.valid);
+        }
+    } else if (p.op == 8u) {
+        uint width = min(count, 256u);
+        if (j >= width) { return; }
+        uint index = i * width + j;
+        if (index < count && index >= first) {
+            uint slot = candidates + index - first;
+            vec3 next = candidate(index, bias, head, headBias, count, moments);
+            A[slot] = next.x;
+            A[slot + n] = next.y;
+            A[slot + 2u * n] = next.z;
         }
     }
 }

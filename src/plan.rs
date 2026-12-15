@@ -49,7 +49,7 @@ pub(crate) struct Dispatch {
     kernel: Kernel,
     dims: [u32; 3],
     slots: [Option<Slot>; 4],
-    training: Option<[u32; 6]>,
+    training: Option<[u32; 12]>,
 }
 
 impl Dispatch {
@@ -90,7 +90,7 @@ impl Dispatch {
         }
     }
 
-    pub(crate) fn training(rows: usize, cols: usize, constants: [u32; 6], arena: &Tensor) -> Self {
+    pub(crate) fn training(rows: usize, cols: usize, constants: [u32; 12], arena: &Tensor) -> Self {
         Self {
             kernel: Kernel::Training,
             dims: [rows as u32, cols as u32, 0],
@@ -164,7 +164,7 @@ impl Resources {
         let push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .size(if resources.stages.iter().any(|s| s.training.is_some()) {
-                56
+                88
             } else {
                 12
             })];
@@ -210,7 +210,7 @@ impl Resources {
         target: Option<&Buffer>,
         output: &Buffer,
         stages: Range<usize>,
-        dynamic: [u32; 8],
+        dynamic: [u32; 10],
     ) -> Result<()> {
         let context = &self.commands.context;
         let cmd = self.commands.cmd;
@@ -258,9 +258,9 @@ impl Resources {
                     &[],
                 );
                 if let Some(fixed) = stage.training {
-                    let mut training = [0; 14];
-                    training[..6].copy_from_slice(&fixed);
-                    training[6..].copy_from_slice(&dynamic);
+                    let mut training = [0; 22];
+                    training[..12].copy_from_slice(&fixed);
+                    training[12..].copy_from_slice(&dynamic);
                     raw.cmd_push_constants(
                         cmd,
                         self.layout,
@@ -374,7 +374,7 @@ impl Work {
         target: Option<&Tensor>,
         output: &mut Tensor,
         stages: Range<usize>,
-        dynamic: [u32; 8],
+        dynamic: [u32; 10],
     ) -> Result<Submission> {
         let context = &self.resources.commands.context;
         input.on(context)?;
@@ -466,7 +466,7 @@ impl Plan {
             None,
             output,
             0..self.work.resources.stages.len(),
-            [0; 8],
+            [0; 10],
         )
     }
 }
