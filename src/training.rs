@@ -6,6 +6,9 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+mod resident;
+pub use resident::{ResidentState, ResidentTraining};
+
 /// Minimum effective width (`softplus(raw) + WIDTH_FLOOR`) for trainable RBFs.
 pub const WIDTH_FLOOR: f32 = 1e-4;
 
@@ -208,6 +211,87 @@ impl Arena {
             gradient_cols,
         })
     }
+
+    fn upload(
+        &self,
+        device: &Device,
+        parameters: &[f32],
+        state: Option<&TrainingState>,
+    ) -> Result<Tensor> {
+        let mut initial = vec![0.; self.shape.len()];
+        initial[..self.parameters].copy_from_slice(parameters);
+        if let Some(state) = state.filter(|s| matches!(s.optimizer, Optimizer::AdamW(_))) {
+            let middle = self.moments_start + self.trainable;
+            initial[self.moments_start..middle].copy_from_slice(&state.first_moments);
+            initial[middle..middle + self.trainable].copy_from_slice(&state.second_moments);
+        }
+        device.upload(self.shape, &initial)
+    }
+}
+
+fn training_stages(
+    arena: &Tensor,
+    layout: &Arena,
+    [batch, inputs, hidden, outputs]: [usize; 4],
+    model: TrainingModel,
+    loss: Loss,
+    optimizer: Optimizer,
+    resident: bool,
+) -> Vec<Dispatch> {
+    let adam = match optimizer {
+        Optimizer::Sgd => None,
+        Optimizer::AdamW(a) => Some(a),
+    };
+    let values = adam
+        .map(|a| [a.beta1, a.beta2, a.epsilon, a.decay].map(f32::to_bits))
+        .unwrap_or([0; 4]);
+    let stage = |op, rows, cols| {
+        Dispatch::training(
+            rows,
+            cols,
+            [
+                op,
+                inputs as u32,
+                hidden as u32,
+                outputs as u32,
+                batch as u32,
+                match model {
+                    TrainingModel::Mlp => 0,
+                    TrainingModel::FixedRbf => 1,
+                    TrainingModel::TrainableRbf => 2,
+                },
+                u32::from(loss == Loss::CrossEntropy),
+                u32::from(adam.is_some()),
+                values[0],
+                values[1],
+                values[2],
+                values[3],
+            ],
+            arena,
+            resident,
+        )
+    };
+    let mut stages = vec![
+        stage(0, batch, inputs.max(outputs)),
+        stage(1, batch, hidden),
+        stage(2, batch, outputs),
+    ];
+    if loss == Loss::CrossEntropy {
+        stages.push(stage(7, batch, 1));
+    }
+    if model != TrainingModel::FixedRbf {
+        stages.push(stage(3, batch, hidden));
+    }
+    let (rows, cols) = (layout.gradient_rows, layout.gradient_cols);
+    stages.push(stage(4, rows, cols));
+    if adam.is_some() {
+        stages.push(stage(8, rows, cols));
+    }
+    stages.extend([stage(5, 1, 1), stage(6, rows, cols)]);
+    if resident {
+        stages.push(stage(9, 1, 1));
+    }
+    stages
 }
 
 fn counts(
@@ -394,71 +478,19 @@ impl TrainingPlan {
         let (parameter_count, trainable_count) = validate_model(
             model, batch_size, inputs, hidden, outputs, parameters, loss, optimizer,
         )?;
-        let Arena {
-            shape: arena_shape,
-            moments_start,
-            gradient_rows,
-            gradient_cols,
-            ..
-        } = Arena::layout(
+        let layout = Arena::layout(
             device, model, batch_size, inputs, hidden, outputs, optimizer,
         )?;
-        let adam = match optimizer {
-            Optimizer::Sgd => None,
-            Optimizer::AdamW(a) => Some(a),
-        };
-        let mut initial = vec![0.0; arena_shape.len()];
-        initial[..parameter_count].copy_from_slice(parameters);
-        if let Some(state) = state.filter(|_| adam.is_some()) {
-            let middle = moments_start + trainable_count;
-            initial[moments_start..middle].copy_from_slice(&state.first_moments);
-            initial[middle..middle + trainable_count].copy_from_slice(&state.second_moments);
-        }
-        let arena = device.upload(arena_shape, &initial)?;
-        let values = adam
-            .map(|a| [a.beta1, a.beta2, a.epsilon, a.decay].map(f32::to_bits))
-            .unwrap_or([0; 4]);
-        let stage = |op, rows, cols| {
-            Dispatch::training(
-                rows,
-                cols,
-                [
-                    op,
-                    inputs as u32,
-                    hidden as u32,
-                    outputs as u32,
-                    batch_size as u32,
-                    match model {
-                        TrainingModel::Mlp => 0,
-                        TrainingModel::FixedRbf => 1,
-                        TrainingModel::TrainableRbf => 2,
-                    },
-                    u32::from(loss == Loss::CrossEntropy),
-                    u32::from(adam.is_some()),
-                    values[0],
-                    values[1],
-                    values[2],
-                    values[3],
-                ],
-                &arena,
-            )
-        };
-        let mut stages = vec![
-            stage(0, batch_size, inputs.max(outputs)),
-            stage(1, batch_size, hidden),
-            stage(2, batch_size, outputs),
-        ];
-        if loss == Loss::CrossEntropy {
-            stages.push(stage(7, batch_size, 1));
-        }
-        if model != TrainingModel::FixedRbf {
-            stages.push(stage(3, batch_size, hidden));
-        }
-        stages.push(stage(4, gradient_rows, gradient_cols));
-        if adam.is_some() {
-            stages.push(stage(8, gradient_rows, gradient_cols));
-        }
-        stages.extend([stage(5, 1, 1), stage(6, gradient_rows, gradient_cols)]);
+        let arena = layout.upload(device, parameters, state)?;
+        let stages = training_stages(
+            &arena,
+            &layout,
+            [batch_size, inputs, hidden, outputs],
+            model,
+            loss,
+            optimizer,
+            false,
+        );
         Ok(Self {
             work: Work::new(device, None, stages)?,
             arena,
@@ -469,7 +501,7 @@ impl TrainingPlan {
             model,
             loss,
             optimizer,
-            moments_start,
+            moments_start: layout.moments_start,
             parameter_count,
             trainable_count,
             iterations: state.map_or(0, |s| s.updates),

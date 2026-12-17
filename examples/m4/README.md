@@ -171,6 +171,17 @@ excluding setup and warm-up. Any nonzero count fails that cell after
 reporting the passes and ranges. Ordinary fit runs do not measure GPU time.
 Driver memory usage and process peak are marked unavailable.
 
+The OBS-05 baseline counts compute and transfer submissions, timeline
+waits, nonblocking completion polls, command recordings, descriptor writes,
+push-constant bytes and logical tensor transfer bytes. One M4 update uses
+one compute submission and wait. The pass also includes the final status
+check (one transfer and wait, eight download bytes), plus upload copies and
+waits in streaming mode. `host_wait_s` measures time inside Vulkan timeline
+wait calls; `status_s` includes the final status transfer and readback.
+These are overlapping parts of `train_s`, not additive intervals.
+Push constants carry per-update control data; they are command traffic,
+not mapped control writes or tensor uploads.
+
 ## Evidence and failures
 
 Each process creates `reports-0`, `reports-1`, etc. Keep them together:

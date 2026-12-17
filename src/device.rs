@@ -6,6 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Instant,
 };
 
 pub(crate) const TILE: u32 = 8;
@@ -33,11 +34,26 @@ pub struct DeviceInfo {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Counters {
+    /// Compute batches submitted to the queue (one per recorded block for replay).
     pub compute_submissions: u64,
+    /// Transfer submissions (upload/download copies), reported separately from compute.
+    pub transfer_submissions: u64,
     pub device_memory_allocations: u64,
     pub pipeline_creations: u64,
     pub uploaded_tensor_bytes: u64,
     pub downloaded_tensor_bytes: u64,
+    /// Host wait calls on the shared queue timeline, including transfer waits.
+    pub host_waits: u64,
+    /// Host time spent in timeline wait calls, in nanoseconds.
+    pub host_wait_ns: u64,
+    /// Non-blocking completion polls (`vkGetSemaphoreCounterValue`).
+    pub completion_polls: u64,
+    /// Command buffers recorded (successful `vkEndCommandBuffer`).
+    pub command_recordings: u64,
+    /// Descriptor bindings written through `vkUpdateDescriptorSets`.
+    pub descriptor_writes: u64,
+    /// Bytes passed to `vkCmdPushConstants`, separate from tensor transfers.
+    pub push_constant_bytes: u64,
     pub host_waits_between_kernels: u64,
     pub device_idle_calls: u64,
 }
@@ -45,10 +61,17 @@ pub struct Counters {
 #[derive(Default)]
 pub(crate) struct Metrics {
     pub compute: AtomicU64,
+    pub transfers: AtomicU64,
     pub allocations: AtomicU64,
     pub pipelines: AtomicU64,
     pub uploaded: AtomicU64,
     pub downloaded: AtomicU64,
+    pub host_waits: AtomicU64,
+    pub host_wait_ns: AtomicU64,
+    pub completion_polls: AtomicU64,
+    pub command_recordings: AtomicU64,
+    pub descriptor_writes: AtomicU64,
+    pub push_constant_bytes: AtomicU64,
 }
 
 #[derive(Default)]
@@ -347,11 +370,18 @@ impl Device {
         let m = &self.0.metrics;
         Counters {
             compute_submissions: m.compute.load(Relaxed),
+            transfer_submissions: m.transfers.load(Relaxed),
             device_memory_allocations: m.allocations.load(Relaxed),
             pipeline_creations: m.pipelines.load(Relaxed),
             uploaded_tensor_bytes: m.uploaded.load(Relaxed),
             downloaded_tensor_bytes: m.downloaded.load(Relaxed),
-            // Both operations are absent from the runtime.
+            host_waits: m.host_waits.load(Relaxed),
+            host_wait_ns: m.host_wait_ns.load(Relaxed),
+            completion_polls: m.completion_polls.load(Relaxed),
+            command_recordings: m.command_recordings.load(Relaxed),
+            descriptor_writes: m.descriptor_writes.load(Relaxed),
+            push_constant_bytes: m.push_constant_bytes.load(Relaxed),
+            // Neither device-wide idle nor waits between kernels are used.
             host_waits_between_kernels: 0,
             device_idle_calls: 0,
         }
@@ -419,6 +449,12 @@ impl Context {
         cmds: &[vk::CommandBufferSubmitInfo<'_>],
         waits: &[vk::SemaphoreSubmitInfo<'_>],
     ) -> Result<u64> {
+        self.enqueue_batches(&mut [vk::SubmitInfo2::default()
+            .command_buffer_infos(cmds)
+            .wait_semaphore_infos(waits)])
+    }
+
+    fn enqueue_batches(&self, batches: &mut [vk::SubmitInfo2<'_>]) -> Result<u64> {
         let mut submitted = self.submitted.lock().expect("queue mutex poisoned");
         let value = submitted
             .checked_add(1)
@@ -427,31 +463,54 @@ impl Context {
             .semaphore(self.timeline)
             .value(value)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let info = vk::SubmitInfo2::default()
-            .command_buffer_infos(cmds)
-            .wait_semaphore_infos(waits)
-            .signal_semaphore_infos(&signals);
-        unsafe {
+        let last = batches.last_mut().expect("nonempty submission");
+        last.p_signal_semaphore_infos = signals.as_ptr();
+        last.signal_semaphore_info_count = 1;
+        let result = unsafe {
             self.raw
-                .queue_submit2(self.queue, &[info], vk::Fence::null())
-        }
-        .map_err(|e| Error::submission("submit Vulkan commands", e))?;
+                .queue_submit2(self.queue, batches, vk::Fence::null())
+        };
+        let last = batches.last_mut().expect("nonempty submission");
+        last.p_signal_semaphore_infos = std::ptr::null();
+        last.signal_semaphore_info_count = 0;
+        result.map_err(|e| Error::submission("submit Vulkan commands", e))?;
         *submitted = value;
         Ok(value)
     }
 
+    pub(crate) fn submit_replayed<const N: usize>(
+        &self,
+        blocks: &[vk::CommandBufferSubmitInfo<'_>; N],
+        count: usize,
+    ) -> Result<u64> {
+        // One queue call makes enqueue all-or-error; each batch is a bounded block.
+        let mut batches = std::array::from_fn::<_, N, _>(|i| {
+            vk::SubmitInfo2::default().command_buffer_infos(std::slice::from_ref(&blocks[i]))
+        });
+        let value = self.enqueue_batches(&mut batches[..count])?;
+        self.metrics.compute.fetch_add(count as u64, Relaxed);
+        Ok(value)
+    }
+
     pub fn complete(&self, value: u64) -> Result<bool> {
+        self.metrics.completion_polls.fetch_add(1, Relaxed);
         unsafe { self.raw.get_semaphore_counter_value(self.timeline) }
             .map(|done| done >= value)
             .map_err(|e| Error::submission("query timeline semaphore", e))
     }
 
     pub fn wait(&self, value: u64) -> Result<()> {
+        self.metrics.host_waits.fetch_add(1, Relaxed);
         let wait = vk::SemaphoreWaitInfo::default()
             .semaphores(std::slice::from_ref(&self.timeline))
             .values(std::slice::from_ref(&value));
-        unsafe { self.raw.wait_semaphores(&wait, u64::MAX) }
-            .map_err(|e| Error::submission("wait for timeline semaphore", e))
+        let start = Instant::now();
+        let result = unsafe { self.raw.wait_semaphores(&wait, u64::MAX) };
+        self.metrics.host_wait_ns.fetch_add(
+            start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            Relaxed,
+        );
+        result.map_err(|e| Error::submission("wait for timeline semaphore", e))
     }
 
     pub fn barrier(
@@ -502,15 +561,24 @@ impl Commands {
     }
 
     pub fn begin(&self) -> Result<()> {
-        let info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        self.begin_with(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
+    }
+
+    pub(crate) fn begin_with(&self, flags: vk::CommandBufferUsageFlags) -> Result<()> {
+        let info = vk::CommandBufferBeginInfo::default().flags(flags);
         unsafe { self.context.raw.begin_command_buffer(self.cmd, &info) }
             .map_err(|e| Error::submission("begin command buffer", e))
     }
 
     pub fn end(&self) -> Result<()> {
-        unsafe { self.context.raw.end_command_buffer(self.cmd) }
-            .map_err(|e| Error::submission("end command buffer", e))
+        let result = unsafe { self.context.raw.end_command_buffer(self.cmd) };
+        if result.is_ok() {
+            self.context
+                .metrics
+                .command_recordings
+                .fetch_add(1, Relaxed);
+        }
+        result.map_err(|e| Error::submission("end command buffer", e))
     }
 }
 

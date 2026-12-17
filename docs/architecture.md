@@ -8,8 +8,10 @@ adds classification, AdamW and checkpointed training.
 [M4](specs/m4-scalable-training.md) adds a public training workflow,
 single-slot streaming and optional K-means++ initialization. The M4
 reference benchmarks passed on Intel Arc Pro B50; release is deferred.
-The [M5 plan](specs/m5-gpu-resident-execution.md) targets lower CPU
-submission and synchronization overhead. Later milestones remain proposed.
+The [M5 vertical slice](specs/m5-gpu-resident-execution.md#implemented-vertical-slice)
+replays bounded MLP/MSE/SGD blocks on a bound dataset. It keeps Vulkan replay
+and retirement separate from training policy, and shares the M4 training
+kernels and state layout. Full M5 acceptance and later milestones remain open.
 See the [crate specification](specs/README.md) for current requirements.
 
 ## Design goal

@@ -309,6 +309,7 @@ fn submit_copy(
     }
     commands.end()?;
     let value = context.submit(cmd)?;
+    context.metrics.transfers.fetch_add(1, Relaxed);
     let count = if download {
         &context.metrics.downloaded
     } else {

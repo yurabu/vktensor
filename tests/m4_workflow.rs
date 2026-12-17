@@ -54,6 +54,51 @@ fn compare(a: &Path, b: &Path) {
 
 #[test]
 #[ignore = "requires a Vulkan GPU"]
+fn measured_pass_counts_updates_and_status_traffic() {
+    let device = hardware();
+    let data = fixture(false);
+    for (mode, uploads) in [
+        (Mode::Resident, 0),
+        (
+            Mode::Streaming {
+                chunk: 4,
+                shuffle: false,
+            },
+            8,
+        ),
+    ] {
+        let cfg = Config {
+            model: TrainingModel::Mlp,
+            optimizer: Optimizer::Sgd,
+            mode,
+            batch: 4,
+            hidden: 5,
+            ..Config::default()
+        };
+        let row = cfg.measure(&device, &data, 2).unwrap();
+        assert_eq!(row.updates, 4);
+        assert_eq!(row.compute_submissions, 4);
+        assert_eq!(row.transfer_submissions, uploads + 1);
+        assert_eq!(row.host_waits, 4 + uploads + 1);
+        assert_eq!(row.command_recordings, 4 + uploads + 1);
+        assert_eq!(row.completion_polls, 0);
+        // Seven dispatches per MLP/MSE/SGD update: four bindings and 88 push bytes each.
+        assert_eq!(row.descriptor_writes, 4 * 7 * 4);
+        assert_eq!(row.push_constant_bytes, 4 * 7 * 88);
+        assert_eq!(row.upload_bytes, if uploads == 0 { 0 } else { 13 * 3 * 4 });
+        assert_eq!(row.download_bytes, 8);
+        assert_eq!(
+            (row.allocations, row.pipeline_creations, row.idle_calls),
+            (0, 0, 0)
+        );
+        assert!(row.host_wait_seconds <= row.train_seconds);
+        assert!(row.status_seconds <= row.train_seconds);
+    }
+    assert_eq!(device.validation_errors(), 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
 fn streamed_restart_and_equivalence() {
     const ROOT: &str = "VKTENSOR_M4_RESTART";
     let child = env::var_os(ROOT);

@@ -15,8 +15,8 @@ pub use model::{GaussianRbf, Linear, Mlp, RbfNet};
 pub use plan::{Plan, Submission};
 pub use tensor::{Shape, Tensor};
 pub use training::{
-    AdamW, Batch, ClassTargets, Loss, Optimizer, TrainingModel, TrainingPlan, TrainingState,
-    WIDTH_FLOOR,
+    AdamW, Batch, ClassTargets, Loss, Optimizer, ResidentState, ResidentTraining, TrainingModel,
+    TrainingPlan, TrainingState, WIDTH_FLOOR,
 };
 
 use ash::vk;

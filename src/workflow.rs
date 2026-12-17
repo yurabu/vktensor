@@ -194,7 +194,9 @@ impl<'a> Session<'a> {
                 Ok(())
             },
         )?;
+        let status_start = Instant::now();
         self.buffers.check_finite(plan)?;
+        row.status_seconds = status_start.elapsed().as_secs_f64();
         row.train_seconds = now.elapsed().as_secs_f64();
         let updates = self.data.counts[0].div_ceil(cfg.batch);
         if steps != limit.unwrap_or(updates) {
@@ -308,6 +310,22 @@ pub struct Epoch {
     pub allocations: u64,
     pub pipeline_creations: u64,
     pub idle_calls: u64,
+    /// Host timeline wait calls during the measured pass, including transfers.
+    pub host_waits: u64,
+    /// Host time spent in those waits, including the status readback wait.
+    pub host_wait_seconds: f64,
+    /// Time spent checking final update status; included in training time.
+    pub status_seconds: f64,
+    /// Compute and transfer command buffers recorded during the measured pass.
+    pub command_recordings: u64,
+    /// Non-blocking completion polls during the measured pass.
+    pub completion_polls: u64,
+    /// Upload/download transfer submissions during the measured pass.
+    pub transfer_submissions: u64,
+    pub compute_submissions: u64,
+    pub descriptor_writes: u64,
+    pub push_constant_bytes: u64,
+    pub download_bytes: u64,
     pub submission_seconds: f64,
     pub upload_seconds: f64,
     pub upload_bytes: u64,
@@ -721,7 +739,8 @@ impl Config {
         Session::new(self, device, data, memory)?.evaluate(&plan, split)
     }
 
-    /// Warm the upload slot and pipelines, then time one pass from the initial state.
+    /// Warm up, then time one pass from the initial state. Pass counters include
+    /// the final status check, but exclude setup, warm-up and state restoration.
     pub fn measure(&self, device: &Device, data: &Dataset, warmup: usize) -> Result<Epoch> {
         let memory = self.estimate(device, data)?;
         let mut session = Session::new(self, device, data, memory)?;
@@ -739,6 +758,16 @@ impl Config {
         row.allocations = after.device_memory_allocations - before.device_memory_allocations;
         row.pipeline_creations = after.pipeline_creations - before.pipeline_creations;
         row.idle_calls = after.device_idle_calls - before.device_idle_calls;
+        row.host_waits = after.host_waits - before.host_waits;
+        row.host_wait_seconds = (after.host_wait_ns - before.host_wait_ns) as f64 * 1e-9;
+        row.command_recordings = after.command_recordings - before.command_recordings;
+        row.completion_polls = after.completion_polls - before.completion_polls;
+        row.transfer_submissions = after.transfer_submissions - before.transfer_submissions;
+        row.compute_submissions = after.compute_submissions - before.compute_submissions;
+        row.descriptor_writes = after.descriptor_writes - before.descriptor_writes;
+        row.push_constant_bytes = after.push_constant_bytes - before.push_constant_bytes;
+        row.upload_bytes = after.uploaded_tensor_bytes - before.uploaded_tensor_bytes;
+        row.download_bytes = after.downloaded_tensor_bytes - before.downloaded_tensor_bytes;
         Ok(row)
     }
 }

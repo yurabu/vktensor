@@ -7,7 +7,7 @@ use ash::vk;
 use std::{
     io::Cursor,
     ops::Range,
-    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    sync::{Arc, Mutex, TryLockError, atomic::Ordering::Relaxed},
 };
 
 const COMPUTE_ACCESS: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
@@ -24,6 +24,7 @@ enum Kernel {
     Relu,
     Gaussian,
     Training,
+    TrainingResident,
 }
 
 impl Kernel {
@@ -33,6 +34,9 @@ impl Kernel {
             Self::Relu => include_bytes!(concat!(env!("OUT_DIR"), "/relu.spv")),
             Self::Gaussian => include_bytes!(concat!(env!("OUT_DIR"), "/gaussian.spv")),
             Self::Training => include_bytes!(concat!(env!("OUT_DIR"), "/training.spv")),
+            Self::TrainingResident => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/training_resident.spv"))
+            }
         }
     }
 }
@@ -90,9 +94,19 @@ impl Dispatch {
         }
     }
 
-    pub(crate) fn training(rows: usize, cols: usize, constants: [u32; 12], arena: &Tensor) -> Self {
+    pub(crate) fn training(
+        rows: usize,
+        cols: usize,
+        constants: [u32; 12],
+        arena: &Tensor,
+        resident: bool,
+    ) -> Self {
         Self {
-            kernel: Kernel::Training,
+            kernel: if resident {
+                Kernel::TrainingResident
+            } else {
+                Kernel::Training
+            },
             dims: [rows as u32, cols as u32, 0],
             slots: [
                 Some(Slot::Input),
@@ -111,13 +125,14 @@ impl Dispatch {
 
 struct Resources {
     commands: Commands,
+    tail: Option<Commands>,
     scratch: Option<Arc<Buffer>>,
     stages: Vec<Dispatch>,
     sets: Vec<vk::DescriptorSet>,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     descriptors: vk::DescriptorPool,
-    pipelines: [vk::Pipeline; 4],
+    pipelines: [vk::Pipeline; 5],
     timestamps: vk::QueryPool,
 }
 
@@ -140,13 +155,14 @@ impl Resources {
     fn new(context: &Arc<Context>, scratch: Option<Shape>, stages: Vec<Dispatch>) -> Result<Self> {
         let mut resources = Self {
             commands: Commands::new(context)?,
+            tail: None,
             scratch: scratch.map(|s| Buffer::storage(context, s)).transpose()?,
             stages,
             sets: Vec::new(),
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             descriptors: vk::DescriptorPool::null(),
-            pipelines: [vk::Pipeline::null(); 4],
+            pipelines: [vk::Pipeline::null(); 5],
             timestamps: vk::QueryPool::null(),
         };
         let raw = &context.raw;
@@ -207,32 +223,10 @@ impl Resources {
         Ok(resources)
     }
 
-    fn record(
-        &self,
-        input: &Buffer,
-        target: Option<&Buffer>,
-        output: &Buffer,
-        stages: Range<usize>,
-        dynamic: [u32; 10],
-    ) -> Result<()> {
+    fn bind(&self, input: &Buffer, target: Option<&Buffer>, output: &Buffer, stages: Range<usize>) {
         let context = &self.commands.context;
-        let cmd = self.commands.cmd;
-        self.commands.begin()?;
-        if self.timestamps != vk::QueryPool::null() {
-            unsafe {
-                context.raw.cmd_reset_query_pool(cmd, self.timestamps, 0, 2);
-                context.raw.cmd_write_timestamp2(
-                    cmd,
-                    vk::PipelineStageFlags2::TOP_OF_PIPE,
-                    self.timestamps,
-                    0,
-                );
-            }
-        }
-        // Cover accesses from earlier submissions on this queue, including buffer reuse
-        // by a different plan and transfers outside the forward pass.
-        context.barrier(cmd, ALL_GPU_ACCESS, COMPUTE_ACCESS);
-        for index in stages.clone() {
+        let mut descriptor_writes = 0;
+        for index in stages {
             let stage = &self.stages[index];
             let set = self.sets[index];
             let count = stage.slots.iter().flatten().count();
@@ -254,47 +248,91 @@ impl Resources {
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(std::slice::from_ref(&infos[i]))
             });
-            let [x, y] = stage.groups();
-            unsafe {
-                let raw = &context.raw;
-                raw.update_descriptor_sets(&writes[..count], &[]);
-                raw.cmd_bind_pipeline(
+            unsafe { context.raw.update_descriptor_sets(&writes[..count], &[]) };
+            descriptor_writes += count as u64;
+        }
+        context
+            .metrics
+            .descriptor_writes
+            .fetch_add(descriptor_writes, Relaxed);
+    }
+
+    fn dispatch(&self, cmd: vk::CommandBuffer, index: usize, dynamic: [u32; 10]) -> u64 {
+        let raw = &self.commands.context.raw;
+        let stage = &self.stages[index];
+        let set = self.sets[index];
+        let [x, y] = stage.groups();
+        unsafe {
+            raw.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipelines[stage.kernel as usize],
+            );
+            raw.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
+            let push_bytes = if let Some(fixed) = stage.training {
+                let mut training = [0; 22];
+                training[..12].copy_from_slice(&fixed);
+                training[12..].copy_from_slice(&dynamic);
+                raw.cmd_push_constants(
                     cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.pipelines[stage.kernel as usize],
-                );
-                raw.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::COMPUTE,
                     self.layout,
+                    vk::ShaderStageFlags::COMPUTE,
                     0,
-                    &[set],
-                    &[],
+                    training.map(u32::to_ne_bytes).as_flattened(),
                 );
-                if let Some(fixed) = stage.training {
-                    let mut training = [0; 22];
-                    training[..12].copy_from_slice(&fixed);
-                    training[12..].copy_from_slice(&dynamic);
-                    raw.cmd_push_constants(
-                        cmd,
-                        self.layout,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        training.map(u32::to_ne_bytes).as_flattened(),
-                    );
-                } else {
-                    raw.cmd_push_constants(
-                        cmd,
-                        self.layout,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        stage.dims.map(u32::to_ne_bytes).as_flattened(),
-                    );
-                }
-                raw.cmd_dispatch(cmd, x, y, 1);
+                size_of_val(&training)
+            } else {
+                raw.cmd_push_constants(
+                    cmd,
+                    self.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    stage.dims.map(u32::to_ne_bytes).as_flattened(),
+                );
+                size_of_val(&stage.dims)
+            };
+            raw.cmd_dispatch(cmd, x, y, 1);
+            push_bytes as u64
+        }
+    }
+
+    fn record(
+        &self,
+        commands: &Commands,
+        stages: Range<usize>,
+        dynamic: [u32; 10],
+        steps: u32,
+        flags: vk::CommandBufferUsageFlags,
+    ) -> Result<()> {
+        let context = &commands.context;
+        let cmd = commands.cmd;
+        commands.begin_with(flags)?;
+        if self.timestamps != vk::QueryPool::null() {
+            unsafe {
+                context.raw.cmd_reset_query_pool(cmd, self.timestamps, 0, 2);
+                context.raw.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    self.timestamps,
+                    0,
+                );
             }
-            if index + 1 != stages.end {
-                context.barrier(cmd, COMPUTE_ACCESS, COMPUTE_ACCESS);
+        }
+        context.barrier(cmd, ALL_GPU_ACCESS, COMPUTE_ACCESS);
+        let mut push_constant_bytes = 0u64;
+        for step in 0..steps {
+            for index in stages.clone() {
+                push_constant_bytes += self.dispatch(cmd, index, dynamic);
+                if step + 1 != steps || index + 1 != stages.end {
+                    context.barrier(cmd, COMPUTE_ACCESS, COMPUTE_ACCESS);
+                }
             }
         }
         if self.timestamps != vk::QueryPool::null() {
@@ -307,7 +345,11 @@ impl Resources {
                 );
             }
         }
-        self.commands.end()
+        context
+            .metrics
+            .push_constant_bytes
+            .fetch_add(push_constant_bytes, Relaxed);
+        commands.end()
     }
 }
 
@@ -381,12 +423,8 @@ impl Work {
         let ctx = &self.resources.commands.context;
         let mut ticks = [0_u64; 2];
         unsafe {
-            ctx.raw.get_query_pool_results(
-                pool,
-                0,
-                &mut ticks,
-                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-            )
+            ctx.raw
+                .get_query_pool_results(pool, 0, &mut ticks, vk::QueryResultFlags::TYPE_64)
         }
         .map_err(|e| Error::vulkan("read timestamp pool", e))?;
         let mask = u64::MAX >> (64 - ctx.timestamp_bits);
@@ -405,17 +443,7 @@ impl Work {
         scratch: Option<Shape>,
         stages: Vec<Dispatch>,
     ) -> Result<Self> {
-        let limits = &device.0.limits;
-        for stage in &stages {
-            let [x, y] = stage.groups();
-            if x > limits.max_compute_work_group_count[0]
-                || y > limits.max_compute_work_group_count[1]
-            {
-                return Err(Error::ResourceLimit(
-                    "dispatch exceeds maxComputeWorkGroupCount",
-                ));
-            }
-        }
+        validate_dispatches(&device.0, &stages)?;
         Ok(Self {
             resources: Arc::new(Resources::new(&device.0, scratch, stages)?),
             previous: Mutex::new(None),
@@ -450,12 +478,18 @@ impl Work {
         }
         input.input_ready()?;
         output.output_available()?;
-        self.resources.record(
+        self.resources.bind(
             &input.buffer,
             target.map(|t| t.buffer.as_ref()),
             &output.buffer,
+            stages.clone(),
+        );
+        self.resources.record(
+            &self.resources.commands,
             stages,
             dynamic,
+            1,
+            vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
         )?;
         let value = context.submit(self.resources.commands.cmd)?;
         context.metrics.compute.fetch_add(1, Relaxed);
@@ -472,6 +506,120 @@ impl Work {
         *previous = Some(flight.clone());
         output.state = State::Produced(flight.clone());
         Ok(Submission(flight))
+    }
+}
+
+fn validate_dispatches(context: &Context, stages: &[Dispatch]) -> Result<()> {
+    let limits = context.limits.max_compute_work_group_count;
+    if stages.iter().any(|stage| {
+        let [x, y] = stage.groups();
+        x > limits[0] || y > limits[1]
+    }) {
+        return Err(Error::ResourceLimit(
+            "dispatch exceeds maxComputeWorkGroupCount",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct Replay {
+    held: KeepAlive,
+    previous: Option<Submission>,
+    dynamic: [u32; 10],
+    tail: u32,
+}
+
+impl Replay {
+    pub(crate) fn new(
+        input: &Tensor,
+        target: &Tensor,
+        output: &Tensor,
+        stages: Vec<Dispatch>,
+        dynamic: [u32; 10],
+        block: u32,
+    ) -> Result<Self> {
+        let context = &input.buffer.context;
+        validate_dispatches(context, &stages)?;
+        let mut resources = Resources::new(context, None, stages)?;
+        resources.tail = Some(Commands::new(context)?);
+        let range = 0..resources.stages.len();
+        resources.bind(
+            &input.buffer,
+            Some(&target.buffer),
+            &output.buffer,
+            range.clone(),
+        );
+        resources.record(
+            &resources.commands,
+            range,
+            dynamic,
+            block,
+            vk::CommandBufferUsageFlags::SIMULTANEOUS_USE,
+        )?;
+        Ok(Self {
+            held: KeepAlive {
+                _resources: Arc::new(resources),
+                _input: input.buffer.clone(),
+                _target: Some(target.buffer.clone()),
+                _output: output.buffer.clone(),
+            },
+            previous: None,
+            dynamic,
+            tail: 0,
+        })
+    }
+
+    pub(crate) fn require_complete(&self) -> Result<()> {
+        if let Some(previous) = &self.previous {
+            previous.0.require_complete()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wait(&self) -> Result<()> {
+        if let Some(previous) = &self.previous {
+            previous.wait()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_tail(&mut self, tail: u32) -> Result<()> {
+        self.require_complete()?;
+        if tail != 0 && tail != self.tail {
+            let resources = &self.held._resources;
+            self.tail = 0;
+            resources.record(
+                resources.tail.as_ref().expect("tail command buffer"),
+                0..resources.stages.len(),
+                self.dynamic,
+                tail,
+                vk::CommandBufferUsageFlags::empty(),
+            )?;
+            self.tail = tail;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit<const N: usize>(&mut self, full: usize, tail: u32) -> Result<Submission> {
+        self.require_complete()?;
+        if tail != 0 && tail != self.tail {
+            return Err(Error::InvalidTraining("resident tail is not prepared"));
+        }
+        let resources = &self.held._resources;
+        let context = &resources.commands.context;
+        let block = vk::CommandBufferSubmitInfo::default().command_buffer(resources.commands.cmd);
+        let mut blocks = [block; N];
+        if tail != 0 {
+            blocks[full].command_buffer = resources.tail.as_ref().expect("tail command buffer").cmd;
+        }
+        let value = context.submit_replayed(&blocks, full + usize::from(tail != 0))?;
+        let submission = Submission(Arc::new(Flight {
+            context: Arc::clone(context),
+            value,
+            keepalive: Mutex::new(Some(self.held.clone())),
+        }));
+        self.previous = Some(Submission(Arc::clone(&submission.0)));
+        Ok(submission)
     }
 }
 
@@ -532,6 +680,7 @@ impl Plan {
     }
 }
 
+#[derive(Clone)]
 struct KeepAlive {
     _resources: Arc<Resources>,
     _input: Arc<Buffer>,
@@ -547,7 +696,11 @@ pub(crate) struct Flight {
 
 impl Flight {
     pub(crate) fn require_complete(&self) -> Result<()> {
-        let mut held = self.keepalive.lock().expect("completion mutex poisoned");
+        let mut held = match self.keepalive.try_lock() {
+            Ok(held) => held,
+            Err(TryLockError::WouldBlock) => return Err(Error::Busy),
+            Err(TryLockError::Poisoned(_)) => panic!("completion mutex poisoned"),
+        };
         if held.is_some() && !self.context.complete(self.value)? {
             return Err(Error::Busy);
         }
@@ -556,14 +709,10 @@ impl Flight {
     }
 
     pub(crate) fn wait(&self) -> Result<()> {
-        if self
-            .keepalive
-            .lock()
-            .expect("completion mutex poisoned")
-            .is_some()
-        {
+        let mut held = self.keepalive.lock().expect("completion mutex poisoned");
+        if held.is_some() {
             self.context.wait(self.value)?;
-            *self.keepalive.lock().expect("completion mutex poisoned") = None;
+            *held = None;
         }
         Ok(())
     }
@@ -598,7 +747,7 @@ impl Submission {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Batch, DeviceOptions, Mlp, TrainingModel, TrainingPlan};
+    use crate::{Batch, DeviceOptions, Mlp, ResidentTraining, TrainingModel, TrainingPlan};
 
     fn hardware() -> Device {
         let validation = std::env::var_os("VKTENSOR_VALIDATION").is_some();
@@ -811,6 +960,31 @@ mod tests {
         drop(y);
         drop(other_y);
         drop(next);
+        assert_eq!(device.validation_errors(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan GPU"]
+    fn resident_early_ticket_drop_keeps_pending_window_and_blocks_reuse() {
+        let device = hardware();
+        let plan =
+            TrainingPlan::new(&device, TrainingModel::Mlp, 1, 1, 1, 1, &[1., 0., 1., 0.]).unwrap();
+        let state = plan.state().unwrap();
+        let input = device.upload([1, 1], &[1.]).unwrap();
+        let target = device.upload([1, 1], &[1.]).unwrap();
+        let mut run = ResidentTraining::bind(&device, &state, &input, &target, 0..1, 0.01).unwrap();
+        run.prepare_steps(33).unwrap();
+        let gate = QueueGate::close(&device.0);
+        let before = device.counters();
+        drop(run.submit_steps(33).unwrap());
+        assert!(matches!(run.submit_steps(33), Err(Error::Busy)));
+        assert!(matches!(run.prepare_steps(34), Err(Error::Busy)));
+        assert_eq!(device.counters().host_waits, before.host_waits);
+        drop(gate);
+        assert_eq!(run.status().unwrap().accepted_steps, 33);
+        run.prepare_steps(34).unwrap();
+        run.submit_steps(34).unwrap().wait().unwrap();
+        assert_eq!(run.status().unwrap().accepted_steps, 67);
         assert_eq!(device.validation_errors(), 0);
     }
 

@@ -19,10 +19,17 @@ layout(push_constant) uniform Constants {
     uint beta2;
     uint epsilon;
     uint decay;
+#ifdef RESIDENT
+    uint partition_start;
+    uint partition_rows;
+    uint reserved;
+    uint batches;
+#else
     uint start;
     uint stride;
     uint rows;
     uint valid;
+#endif
     uint rate;
     uint stepLow;
     uint stepHigh;
@@ -80,9 +87,29 @@ void main() {
     uint n = count - first;
     uint candidates = moments + 2u * n;
 
+#ifdef RESIDENT
+    // The singleton status/advance stages are the only control writers.
+    if ((p.op == 5u || p.op == 9u) && (i != 0u || j != 0u)) { return; }
+    if (Y[2] != 0.0 || Y[3] != 0.0) { return; }
+    uint accepted = uint(Y[0]) | (uint(Y[1]) << 16u);
+    uint step = accepted + 1u;
+    if (p.op == 9u) {
+        Y[0] = float(step & 0xffffu);
+        Y[1] = float(step >> 16u);
+        return;
+    }
+    uint offset = (accepted % p.batches) * p.b;
+    uint start = p.partition_start + offset;
+    uint valid = min(p.b, p.partition_rows - offset);
+#define BATCH_ROW (start + i)
+#else
+    uint valid = p.valid;
+#define BATCH_ROW ((p.start + i * p.stride) % p.rows)
+#endif
+
     if (p.op == 0u) {
-        if (i >= p.valid) { return; }
-        uint row = (p.start + i * p.stride) % p.rows;
+        if (i >= valid) { return; }
+        uint row = BATCH_ROW;
         if (j < p.d) { A[xBase + i * p.d + j] = X[row * p.d + j]; }
         if (p.training != 0u) {
             if (p.classes == 0u && j < p.o) {
@@ -90,7 +117,7 @@ void main() {
             }
         }
     } else if (p.op == 1u) {
-        if (i >= p.valid || j >= p.h) { return; }
+        if (i >= valid || j >= p.h) { return; }
         float value = 0.0;
         if (p.model == 0u) {
             value = A[bias + j];
@@ -110,19 +137,22 @@ void main() {
     } else if (p.op == 2u) {
         if (i >= p.b || j >= p.o) { return; }
         float value = 0.0;
-        if (i < p.valid) {
+        if (i < valid) {
             value = A[headBias + j];
             for (uint k = 0u; k < p.h; ++k) {
                 value += A[feature + i * p.h + k] * A[head + k * p.o + j];
             }
         }
-        if (p.training != 0u && i < p.valid) {
+        if (p.training != 0u && i < valid) {
             A[outputBase + i * p.o + j] = p.classes == 0u ? value - A[tBase + i * p.o + j] : value;
-        } else if (p.training == 0u) {
+        }
+#ifndef RESIDENT
+        else if (p.training == 0u) {
             Y[i * p.o + j] = value;
         }
+#endif
     } else if (p.op == 3u) {
-        if (i >= p.valid || j >= p.h) { return; }
+        if (i >= valid || j >= p.h) { return; }
         float sum = 0.0;
         for (uint k = 0u; k < p.o; ++k) {
             sum += A[outputBase + i * p.o + k] * A[head + j * p.o + k];
@@ -143,13 +173,13 @@ void main() {
             uint offset = index - head;
             uint unit = offset / p.o;
             uint col = offset % p.o;
-            for (uint r = 0u; r < p.valid; ++r) {
+            for (uint r = 0u; r < valid; ++r) {
                 float f = unit == p.h ? 1.0 : A[feature + r * p.h + unit];
                 sum += f * A[outputBase + r * p.o + col];
             }
         } else if (p.model == 0u) {
             uint unit = index % p.h;
-            for (uint r = 0u; r < p.valid; ++r) {
+            for (uint r = 0u; r < valid; ++r) {
                 float f = index >= bias ? 1.0 : A[xBase + r * p.d + index / p.h];
                 sum += f * A[hiddenGrad + r * p.h + unit];
             }
@@ -157,7 +187,7 @@ void main() {
             bool isWidth = index >= bias;
             uint unit = isWidth ? index - bias : index / p.d;
             float sigma = sigmaAt(unit, bias);
-            for (uint r = 0u; r < p.valid; ++r) {
+            for (uint r = 0u; r < valid; ++r) {
                 float g = A[hiddenGrad + r * p.h + unit];
                 // Zero Gaussian contributions have the limiting derivative zero.
                 if (g == 0.0) { continue; }
@@ -179,19 +209,19 @@ void main() {
                 sum *= (raw >= 0.0 ? 1.0 : z) / (1.0 + z);
             }
         }
-        A[count + index] = p.classes == 0u ? sum * (2.0 / float(p.valid * p.o)) : sum;
+        A[count + index] = p.classes == 0u ? sum * (2.0 / float(valid * p.o)) : sum;
     } else if (p.op == 5u) {
         if (i != 0u || j != 0u) { return; }
         float loss = 0.0;
         if (p.classes == 0u) {
-            for (uint k = 0u; k < p.valid * p.o; ++k) {
+            for (uint k = 0u; k < valid * p.o; ++k) {
                 float e = A[outputBase + k];
                 loss += e * e;
             }
-            loss /= float(p.valid * p.o);
+            loss /= float(valid * p.o);
         } else {
-            for (uint k = 0u; k < p.valid; ++k) { loss += A[tBase + k * p.o]; }
-            loss /= float(p.valid);
+            for (uint k = 0u; k < valid; ++k) { loss += A[tBase + k * p.o]; }
+            loss /= float(valid);
         }
         bool ok = finite(loss);
         for (uint k = first; k < count && ok; ++k) {
@@ -204,13 +234,22 @@ void main() {
                     && finite(A[slot + 2u * n]) && A[slot + 2u * n] >= 0.0;
             }
         }
+#ifdef RESIDENT
+        if (!ok) {
+            Y[2] = float(step & 0xffffu);
+            Y[3] = float(step >> 16u);
+        }
+#else
         if (!ok && A[status] == 0.0 && A[status + 1u] == 0.0) {
             A[status] = float(p.stepLow);
             A[status + 1u] = float(p.stepHigh);
         }
         Y[0] = loss;
+#endif
     } else if (p.op == 6u) {
+#ifndef RESIDENT
         if (A[status] != 0.0 || A[status + 1u] != 0.0) { return; }
+#endif
         uint width = min(count, 256u);
         if (j >= width) { return; }
         uint index = i * width + j;
@@ -225,9 +264,9 @@ void main() {
             }
         }
     } else if (p.op == 7u) {
-        if (i >= p.valid || j != 0u) { return; }
+        if (i >= valid || j != 0u) { return; }
         uint base = outputBase + i * p.o;
-        uint label = T[(p.start + i * p.stride) % p.rows];
+        uint label = T[BATCH_ROW];
         float largest = A[base];
         bool ok = true;
         for (uint k = 0u; k < p.o; ++k) {
@@ -239,7 +278,7 @@ void main() {
         for (uint k = 0u; k < p.o; ++k) { sum += exp(A[base + k] - largest); }
         A[tBase + i * p.o] = ok ? log(sum) - (A[base + label] - largest) : uintBitsToFloat(0x7fc00000u);
         for (uint k = 0u; k < p.o; ++k) {
-            A[base + k] = (exp(A[base + k] - largest) / sum - (k == label ? 1.0 : 0.0)) / float(p.valid);
+            A[base + k] = (exp(A[base + k] - largest) / sum - (k == label ? 1.0 : 0.0)) / float(valid);
         }
     } else if (p.op == 8u) {
         uint width = min(count, 256u);

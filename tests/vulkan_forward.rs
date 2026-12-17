@@ -261,11 +261,18 @@ fn measure(
     let after = device.counters();
     let counters = Counters {
         compute_submissions: after.compute_submissions - before.compute_submissions,
+        transfer_submissions: after.transfer_submissions - before.transfer_submissions,
         device_memory_allocations: after.device_memory_allocations
             - before.device_memory_allocations,
         pipeline_creations: after.pipeline_creations - before.pipeline_creations,
         uploaded_tensor_bytes: after.uploaded_tensor_bytes - before.uploaded_tensor_bytes,
         downloaded_tensor_bytes: after.downloaded_tensor_bytes - before.downloaded_tensor_bytes,
+        host_waits: after.host_waits - before.host_waits,
+        host_wait_ns: after.host_wait_ns - before.host_wait_ns,
+        completion_polls: after.completion_polls - before.completion_polls,
+        command_recordings: after.command_recordings - before.command_recordings,
+        descriptor_writes: after.descriptor_writes - before.descriptor_writes,
+        push_constant_bytes: after.push_constant_bytes - before.push_constant_bytes,
         host_waits_between_kernels: after.host_waits_between_kernels
             - before.host_waits_between_kernels,
         device_idle_calls: after.device_idle_calls - before.device_idle_calls,
@@ -275,10 +282,16 @@ fn measure(
         counters,
         Counters {
             compute_submissions: 100,
+            host_waits: 100,
+            command_recordings: 100,
+            host_wait_ns: counters.host_wait_ns,
+            descriptor_writes: if name == "MLP" { 900 } else { 800 },
+            push_constant_bytes: if name == "MLP" { 3_600 } else { 2_400 },
             ..Counters::default()
         },
         "{name}"
     );
+    assert!(u128::from(counters.host_wait_ns) <= elapsed.as_nanos());
     error.max(compare(device, name, &output, shape, expected[1]))
 }
 

@@ -18,9 +18,9 @@ verified Iris and Concrete workflows.
 defines the public training workflow, bounded streaming, MNIST
 classification and full HIGGS processing. Release is deferred.
 
-[M5 GPU-resident execution plan](m5-gpu-resident-execution.md) proposes
-multi-update submissions, device-side scheduling and compact metrics.
-Its acceptance targets are not current runtime guarantees.
+[M5 GPU-resident execution](m5-gpu-resident-execution.md) includes a verified
+MLP/MSE/SGD vertical slice with bounded replay and device-side scheduling.
+Compact metrics, broader model support and full acceptance remain open.
 
 ## Current requirements
 

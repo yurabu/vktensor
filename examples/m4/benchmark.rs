@@ -380,7 +380,7 @@ const SWEEP: [(usize, usize); 6] = [
     (1024, 64),
     (1024, 512),
 ];
-const COUNTERS: [&str; 11] = [
+const COUNTERS: [&str; 13] = [
     "samples_s",
     "updates_s",
     "compute_samples_s",
@@ -392,6 +392,21 @@ const COUNTERS: [&str; 11] = [
     "submission_s",
     "tracked_peak_bytes",
     "pass_wall_s",
+    "host_wait_s",
+    "status_s",
+];
+const ACTIVITY: [&str; 11] = [
+    "allocations",
+    "pipeline_creations",
+    "idle_calls",
+    "host_waits",
+    "command_recordings",
+    "completion_polls",
+    "transfer_submissions",
+    "compute_submissions",
+    "descriptor_writes",
+    "push_constant_bytes",
+    "download_bytes",
 ];
 
 fn range<T: std::fmt::Display + PartialOrd>(mut values: [T; 3]) -> String {
@@ -406,26 +421,41 @@ fn gpu_range(values: [Option<f64>; 3]) -> String {
     }
 }
 
+fn pass_headers(r: &Reports) -> Result<()> {
+    r.append(
+        "passes.csv",
+        format_args!(
+            "run,pass,{},gpu_s,{}",
+            COUNTERS.join(","),
+            ACTIVITY.join(",")
+        ),
+    )?;
+    r.append("aggregate.csv", "run,counter,min,median,max")?;
+    Ok(())
+}
+
 fn measure(r: &Reports, id: &str, cfg: &Config, data: &Dataset) -> Result<()> {
     r.plan(id, cfg, data)?;
+    let rows = data.counts[0];
     let mut passes = [[0.; COUNTERS.len()]; 3];
     let mut gpu = [None; 3];
-    let mut activity = [[0; 3]; 3];
+    let mut activity = [[0; ACTIVITY.len()]; 3];
+    let mut unexpected_sync = false;
     for (index, counters) in passes.iter_mut().enumerate() {
         r.device.peak_allocated_bytes(true);
         let start = Instant::now();
         let e = cfg.measure(r.device, data, 10)?;
         let wall = start.elapsed().as_secs_f64();
-        if e.updates as usize != PREFIX / cfg.batch
+        if e.updates as usize != rows.div_ceil(cfg.batch)
             || e.train_seconds <= 0.
             || e.compute_seconds <= 0.
         {
             return Err("incomplete or untimed pass".into());
         }
         *counters = [
-            PREFIX as f64 / e.train_seconds,
+            rows as f64 / e.train_seconds,
             e.updates as f64 / e.train_seconds,
-            PREFIX as f64 / e.compute_seconds,
+            rows as f64 / e.compute_seconds,
             e.updates as f64 / e.compute_seconds,
             e.train_seconds,
             e.compute_seconds,
@@ -434,24 +464,46 @@ fn measure(r: &Reports, id: &str, cfg: &Config, data: &Dataset) -> Result<()> {
             e.submission_seconds,
             r.device.peak_allocated_bytes(false) as f64,
             wall,
+            e.host_wait_seconds,
+            e.status_seconds,
         ];
+        gpu[index] = e.gpu_seconds;
+        activity[index] = [
+            e.allocations,
+            e.pipeline_creations,
+            e.idle_calls,
+            e.host_waits,
+            e.command_recordings,
+            e.completion_polls,
+            e.transfer_submissions,
+            e.compute_submissions,
+            e.descriptor_writes,
+            e.push_constant_bytes,
+            e.download_bytes,
+        ];
+        let submissions = e.compute_submissions + e.transfer_submissions;
+        unexpected_sync |= e.compute_submissions != u64::from(e.updates)
+            || e.host_waits != submissions
+            || e.command_recordings != submissions
+            || e.download_bytes != 2 * size_of::<f32>() as u64
+            || (cfg.mode == Mode::Resident && (e.transfer_submissions != 1 || e.upload_bytes != 0));
         let values = counters
             .iter()
             .map(f64::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        gpu[index] = e.gpu_seconds;
-        activity[index] = [e.allocations, e.pipeline_creations, e.idle_calls];
+        let activity_values = activity[index]
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let seconds = e
             .gpu_seconds
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unavailable".into());
         r.append(
             "passes.csv",
-            format_args!(
-                "{id},{index},{values},{seconds},{},{},{}",
-                e.allocations, e.pipeline_creations, e.idle_calls
-            ),
+            format_args!("{id},{index},{values},{seconds},{activity_values}"),
         )?;
     }
     for (i, name) in COUNTERS.iter().enumerate() {
@@ -464,17 +516,19 @@ fn measure(r: &Reports, id: &str, cfg: &Config, data: &Dataset) -> Result<()> {
         "aggregate.csv",
         format_args!("{id},gpu_s,{}", gpu_range(gpu)),
     )?;
-    for (i, name) in ["allocations", "pipeline_creations", "idle_calls"]
-        .iter()
-        .enumerate()
-    {
+    for (i, name) in ACTIVITY.iter().enumerate() {
         r.append(
             "aggregate.csv",
             format_args!("{id},{name},{}", range(activity.map(|p| p[i]))),
         )?;
     }
-    if activity.iter().flatten().any(|&count| count != 0) {
+    if activity.iter().any(|row| row[..3] != [0; 3]) {
         return Err("unexpected allocation, pipeline creation or idle call after warm-up".into());
+    }
+    if unexpected_sync {
+        return Err(
+            "unexpected submission, wait, recording or transfer counts during M4 pass".into(),
+        );
     }
     Ok(())
 }
@@ -488,14 +542,7 @@ fn perf(r: &Reports, path: &Path) -> Result<()> {
         "metadata.txt",
         format_args!("warmup_updates=10\npreprocessing_s={preprocessing}\ngpu_seconds=passes.csv:gpu_s (Vulkan timestamps when supported)"),
     )?;
-    r.append(
-        "passes.csv",
-        format_args!(
-            "run,pass,{},gpu_s,allocations,pipeline_creations,idle_calls",
-            COUNTERS.join(",")
-        ),
-    )?;
-    r.append("aggregate.csv", "run,counter,min,median,max")?;
+    pass_headers(r)?;
     let mut failed = false;
     for model in MODELS {
         for (batch, hidden) in SWEEP {
@@ -543,6 +590,72 @@ fn perf(r: &Reports, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn measured_pass_reports_match_their_headers_and_aggregates() -> Result<()> {
+        use std::{env, fs};
+        use vktensor::{
+            Device, DeviceOptions,
+            dataset::{Column, Partition, Schema, Task},
+        };
+
+        let device = Device::new(DeviceOptions {
+            validation: env::var_os("VKTENSOR_VALIDATION").is_some(),
+            ..DeviceOptions::default()
+        })?;
+        let data = Dataset::rows(
+            (0..4_007)
+                .map(|i| vec![i.to_string(), (i % 3).to_string()])
+                .collect(),
+            Schema {
+                header: false,
+                features: vec![Column::Index(0)],
+                target: Column::Index(1),
+                task: Task::Regression,
+            },
+            Partition::Counts([3_999, 4, 4]),
+        )?;
+        let cfg = Config {
+            batch: 4,
+            hidden: 5,
+            ..Config::default()
+        };
+        let root = env::temp_dir().join(format!("vktensor-m4-pass-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let result = (|| -> Result<_> {
+            let reports = Reports::new(&device, &root, false)?;
+            pass_headers(&reports)?;
+            measure(&reports, "fixture", &cfg, &data)?;
+            let dir = root.join("reports-0");
+            Ok((
+                fs::read_to_string(dir.join("passes.csv"))?,
+                fs::read_to_string(dir.join("aggregate.csv"))?,
+            ))
+        })();
+        fs::remove_dir_all(&root)?;
+        let (passes, aggregate) = result?;
+        let mut lines = passes.lines();
+        let header: Vec<_> = lines.next().unwrap().split(',').collect();
+        let passes: Vec<_> = lines
+            .map(|line| line.split(',').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(passes.len(), 3);
+        assert!(passes.iter().all(|row| row.len() == header.len()));
+        for (counter, value) in [
+            ("compute_submissions", "1000"),
+            ("host_waits", "1001"),
+            ("transfer_submissions", "1"),
+            ("download_bytes", "8"),
+        ] {
+            let col = header.iter().position(|&name| name == counter).unwrap();
+            assert!(passes.iter().all(|row| row[col] == value));
+            let expected = format!("fixture,{counter},{value},{value},{value}");
+            assert!(aggregate.lines().any(|line| line == expected));
+        }
+        assert_eq!(device.validation_errors(), 0);
+        Ok(())
+    }
 
     #[test]
     fn gpu_range_requires_three_timestamped_passes() {

@@ -1,8 +1,63 @@
 # M5 plan: GPU-resident execution with fewer host waits
 
-**Status:** Proposed. Baseline: [M4](m4-scalable-training.md), commit
-`7bf7f07`. This is an implementation and measurement plan, not a performance
-claim or a release commitment.
+**Status:** The low-level MLP/MSE/SGD vertical slice and a paired runner are
+implemented. RBF, classification, AdamW, metric reduction and workflow
+integration remain open. The M4 implementation baseline is commit `7bf7f07`;
+its [benchmark](../../examples/m4/README.md#scale-04-and-perf-04) exposes OBS-05
+counters.
+
+## Implemented vertical slice
+
+[`ResidentTraining`](../../src/training/resident.rs) binds a fixed dataset,
+partition and learning rate to a separate model initialized from
+`TrainingState`. It shares the arena layout, stage order and math with M4;
+the [resident shader variant](../../shaders/training.comp) changes only the
+schedule, failure guard and step commit. The trainer holds immutable input
+borrows, and the scheduler retains Vulkan resources until the window
+completes, even if the caller drops the ticket.
+
+```rust,ignore
+let mut run = ResidentTraining::bind(&device, &initial, &features, &targets, 0..train_rows, lr)?;
+run.prepare_steps(1_000)?;                // record or reuse the eight-update tail
+run.submit_steps(1_000)?.wait()?;          // completion only
+let status = run.status()?;              // explicit 16-byte readback
+let checkpoint_state = run.training_state()?; // explicit export; fails on rejection
+```
+
+The scheduler reserves two compute command buffers (one 32-update block and
+one replaceable tail), one descriptor set per stage and no timestamp
+queries. The status buffer and staging slot each hold 16 logical bytes;
+staging allocations may be padded. A window accepts up to 10,000 updates.
+Host submission storage has a fixed capacity of 313 block entries. Each
+window makes one `vkQueueSubmit2` call with one batch per block, counted
+separately in `compute_submissions`. Only the last batch signals completion.
+The status record tracks progress and rejections, not loss or accuracy.
+
+Run the paired vertical-slice fixture with
+`cargo run --release --example m5 -- --device N`. It alternates M4/M5
+order over five trials, checks final parameter agreement, and fails when
+the warmed M5 window records commands, rewrites descriptors, transfers
+payload or waits between updates. This is a regression fixture, not the
+classification/AdamW throughput protocol below.
+
+### Verification
+
+With LunarG SDK 1.4.370, all 47 tests passed with Khronos synchronization
+validation enabled, including parity with M4, pending ticket drop, rejection
+handling and the 10,000-update window. To reproduce in PowerShell:
+
+```powershell
+$env:VKTENSOR_VALIDATION = '1'
+cargo test --all-targets -- --include-ignored
+Remove-Item Env:VKTENSOR_VALIDATION
+```
+
+Separately, five paired release trials on the Intel Arc Pro B50 (driver
+101.9175) used the generated 31,987-row regression fixture, batch 32 and
+width 128. Each 1,000-update M5 window used 32 compute batches, one host
+wait and zero payload transfers before the explicit status readback. Median
+throughput was about 1,540 updates/s for M5 vs. 1,304 for M4. This verifies
+the vertical slice only; it does not establish full M5 acceptance.
 
 ## Outcome
 
