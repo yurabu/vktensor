@@ -187,8 +187,8 @@ impl<'a> Session<'a> {
                 stats.submission_seconds += begin.elapsed().as_secs_f64();
                 work.wait()?;
                 stats.compute_seconds += begin.elapsed().as_secs_f64();
-                if let Some(seconds) = plan.elapsed()? {
-                    *stats.gpu_seconds.get_or_insert(0.) += seconds;
+                if let Some(stages) = plan.elapsed()? {
+                    *stats.gpu_seconds.get_or_insert(0.) += stages.iter().sum::<f64>();
                 }
                 steps += 1;
                 Ok(())

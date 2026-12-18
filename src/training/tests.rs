@@ -765,3 +765,50 @@ fn training_relu_zero_rejected_steps_and_xor() {
     );
     assert_eq!(device.validation_errors(), 0);
 }
+
+/// OBS-06: report the per-stage GPU durations for one training submission.
+///
+/// This is the measurement vehicle that selects the KERN work: it enables the
+/// two-query-per-stage timestamp pool, submits one step, and prints the per-stage
+/// breakdown so a bottleneck (op-5 loss/finiteness, op-4 backward, ...) is
+/// identified before optimizing. The sum of the stages should be within the
+/// device timestamp granularity of the whole-plan time for the same submission.
+#[test]
+#[ignore = "requires a physical Vulkan GPU"]
+fn m6_per_stage_breakdown() {
+    let device = hardware();
+    let x = device.upload([2, 2], &X).unwrap();
+    let t = device.upload([2, 1], &T).unwrap();
+    let batch = Batch {
+        start: 0,
+        stride: 2,
+        valid: 2,
+    };
+    let mut loss = device.empty([1]).unwrap();
+    let mut plan = TrainingPlan::new(&device, TrainingModel::Mlp, 4, 2, 3, 1, &MLP).unwrap();
+    plan.enable_timing().unwrap();
+    let work = plan.step(&x, &t, batch, 0.01, &mut loss).unwrap();
+    work.wait().unwrap();
+    let stages = plan
+        .elapsed()
+        .unwrap()
+        .expect("timestamp pool is available");
+    // MLP/MSE/SGD, non-resident: ops 0,1,2,3,4,5,6 (no op-7/8/9).
+    assert_eq!(stages.len(), 7, "one duration per training stage");
+    let names = [
+        "gather",
+        "forward",
+        "output",
+        "hidden gradient",
+        "backward",
+        "loss/finiteness",
+        "update",
+    ];
+    let total = stages.iter().sum::<f64>();
+    for (name, stage) in names.iter().zip(stages.iter()) {
+        eprintln!("  {name:<20} {:>10.3} ms", stage * 1e3);
+    }
+    eprintln!("  {0:<20} {1:>10.3} ms", "total", total * 1e3);
+    assert!(stages.iter().all(|s| *s >= 0.0));
+    assert_eq!(device.validation_errors(), 0);
+}

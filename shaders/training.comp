@@ -6,6 +6,9 @@ layout(set = 0, binding = 1, std430) readonly buffer Targets { uint T[]; };
 layout(set = 0, binding = 2, std430) buffer Arena { float A[]; };
 layout(set = 0, binding = 3, std430) buffer Output { float Y[]; };
 
+shared float partialLoss[64];
+shared uint partialOk[64];
+
 layout(push_constant) uniform Constants {
     uint op;
     uint d;
@@ -89,7 +92,7 @@ void main() {
 
 #ifdef RESIDENT
     // The singleton status/advance stages are the only control writers.
-    if ((p.op == 5u || p.op == 9u) && (i != 0u || j != 0u)) { return; }
+    if (p.op == 9u && (i != 0u || j != 0u)) { return; }
     if (Y[2] != 0.0 || Y[3] != 0.0) { return; }
     uint accepted = uint(Y[0]) | (uint(Y[1]) << 16u);
     uint step = accepted + 1u;
@@ -211,41 +214,61 @@ void main() {
         }
         A[count + index] = p.classes == 0u ? sum * (2.0 / float(valid * p.o)) : sum;
     } else if (p.op == 5u) {
-        if (i != 0u || j != 0u) { return; }
+        // KERN-06d: the loss is a fixed term set and the reject decision is a boolean
+        // OR over the finite-flags, so the whole work group combines them with a
+        // shared-memory tree reduction. No floating-point atomics are used.
+        uint tid = j + 8u * i;
         float loss = 0.0;
         if (p.classes == 0u) {
-            for (uint k = 0u; k < valid * p.o; ++k) {
+            uint terms = valid * p.o;
+            for (uint k = tid; k < terms; k += 64u) {
                 float e = A[outputBase + k];
                 loss += e * e;
             }
-            loss /= float(valid * p.o);
         } else {
-            for (uint k = 0u; k < valid; ++k) { loss += A[tBase + k * p.o]; }
-            loss /= float(valid);
+            for (uint k = tid; k < valid; k += 64u) { loss += A[tBase + k * p.o]; }
         }
-        bool ok = finite(loss);
-        for (uint k = first; k < count && ok; ++k) {
+        bool ok = true;
+        for (uint k = first + tid; k < count; k += 64u) {
             float grad = A[count + k];
+            bool fine;
             if (p.adam == 0u) {
-                ok = finite(grad) && finite(candidate(k, bias, head, headBias, count, moments).x);
+                fine = finite(grad) && finite(candidate(k, bias, head, headBias, count, moments).x);
             } else {
                 uint slot = candidates + k - first;
-                ok = finite(grad) && finite(A[slot]) && finite(A[slot + n])
+                fine = finite(grad) && finite(A[slot]) && finite(A[slot + n])
                     && finite(A[slot + 2u * n]) && A[slot + 2u * n] >= 0.0;
             }
+            ok = ok && fine;
         }
+        partialLoss[tid] = loss;
+        partialOk[tid] = ok ? 1u : 0u;
+        barrier();
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                partialLoss[tid] += partialLoss[tid + stride];
+                partialOk[tid] |= partialOk[tid + stride];
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            float total = partialLoss[0];
+            if (p.classes == 0u) { total /= float(valid * p.o); }
+            else { total /= float(valid); }
+            bool reject = !finite(total) || partialOk[0] == 0u;
 #ifdef RESIDENT
-        if (!ok) {
-            Y[2] = float(step & 0xffffu);
-            Y[3] = float(step >> 16u);
-        }
+            if (reject) {
+                Y[2] = float(step & 0xffffu);
+                Y[3] = float(step >> 16u);
+            }
 #else
-        if (!ok && A[status] == 0.0 && A[status + 1u] == 0.0) {
-            A[status] = float(p.stepLow);
-            A[status + 1u] = float(p.stepHigh);
-        }
-        Y[0] = loss;
+            if (reject && A[status] == 0.0 && A[status + 1u] == 0.0) {
+                A[status] = float(p.stepLow);
+                A[status + 1u] = float(p.stepHigh);
+            }
+            Y[0] = total;
 #endif
+        }
     } else if (p.op == 6u) {
 #ifndef RESIDENT
         if (A[status] != 0.0 || A[status + 1u] != 0.0) { return; }

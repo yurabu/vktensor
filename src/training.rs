@@ -395,7 +395,7 @@ impl TrainingPlan {
         self.work.enable_timing()
     }
 
-    pub(crate) fn elapsed(&self) -> Result<Option<f64>> {
+    pub(crate) fn elapsed(&self) -> Result<Option<Vec<f64>>> {
         self.work.elapsed()
     }
 

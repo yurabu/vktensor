@@ -314,14 +314,14 @@ impl Resources {
         let context = &commands.context;
         let cmd = commands.cmd;
         commands.begin_with(flags)?;
-        if self.timestamps != vk::QueryPool::null() {
+        let timed = self.timestamps != vk::QueryPool::null();
+        if timed {
             unsafe {
-                context.raw.cmd_reset_query_pool(cmd, self.timestamps, 0, 2);
-                context.raw.cmd_write_timestamp2(
+                context.raw.cmd_reset_query_pool(
                     cmd,
-                    vk::PipelineStageFlags2::TOP_OF_PIPE,
                     self.timestamps,
                     0,
+                    2 * self.stages.len() as u32,
                 );
             }
         }
@@ -329,20 +329,30 @@ impl Resources {
         let mut push_constant_bytes = 0u64;
         for step in 0..steps {
             for index in stages.clone() {
+                if timed {
+                    unsafe {
+                        context.raw.cmd_write_timestamp2(
+                            cmd,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            self.timestamps,
+                            2 * index as u32,
+                        );
+                    }
+                }
                 push_constant_bytes += self.dispatch(cmd, index, dynamic);
+                if timed {
+                    unsafe {
+                        context.raw.cmd_write_timestamp2(
+                            cmd,
+                            vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                            self.timestamps,
+                            2 * index as u32 + 1,
+                        );
+                    }
+                }
                 if step + 1 != steps || index + 1 != stages.end {
                     context.barrier(cmd, COMPUTE_ACCESS, COMPUTE_ACCESS);
                 }
-            }
-        }
-        if self.timestamps != vk::QueryPool::null() {
-            unsafe {
-                context.raw.cmd_write_timestamp2(
-                    cmd,
-                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                    self.timestamps,
-                    1,
-                );
             }
         }
         context
@@ -407,31 +417,38 @@ impl Work {
         if ctx.timestamp_bits != 0 && resources.timestamps == vk::QueryPool::null() {
             let info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(2);
+                // One before/after pair per stage (OBS-06).
+                .query_count(2 * resources.stages.len() as u32);
             resources.timestamps = unsafe { ctx.raw.create_query_pool(&info, None) }
                 .map_err(|e| Error::vulkan("create timestamp pool", e))?;
         }
         Ok(())
     }
 
+    /// Per-stage GPU durations, in stage order, for the last submitted window.
     /// Read after the one active submission has completed, before reusing its slot.
-    pub(crate) fn elapsed(&self) -> Result<Option<f64>> {
+    /// Returns `None` when timestamps are unavailable or timing was not enabled.
+    pub(crate) fn elapsed(&self) -> Result<Option<Vec<f64>>> {
         let pool = self.resources.timestamps;
         if pool == vk::QueryPool::null() {
             return Ok(None);
         }
         let ctx = &self.resources.commands.context;
-        let mut ticks = [0_u64; 2];
+        let stages = self.resources.stages.len();
+        let mut ticks = vec![0_u64; 2 * stages];
         unsafe {
             ctx.raw
                 .get_query_pool_results(pool, 0, &mut ticks, vk::QueryResultFlags::TYPE_64)
         }
         .map_err(|e| Error::vulkan("read timestamp pool", e))?;
         let mask = u64::MAX >> (64 - ctx.timestamp_bits);
-        let delta = ticks[1].wrapping_sub(ticks[0]) & mask;
-        Ok(Some(
-            delta as f64 * f64::from(ctx.limits.timestamp_period) * 1e-9,
-        ))
+        let period = f64::from(ctx.limits.timestamp_period) * 1e-9;
+        let mut per_stage = Vec::with_capacity(stages);
+        for index in 0..stages {
+            let delta = ticks[2 * index + 1].wrapping_sub(ticks[2 * index]) & mask;
+            per_stage.push(delta as f64 * period);
+        }
+        Ok(Some(per_stage))
     }
 
     pub(crate) fn stage_count(&self) -> usize {
