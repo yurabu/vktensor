@@ -236,11 +236,15 @@ It does not silently change the batch size, execution mode, or device.
 5. [M5: GPU-resident execution](specs/m5-gpu-resident-execution.md).
    Reuse recorded work across ordered updates, keep batch state and
    reductions on the GPU, and synchronize at explicit reporting boundaries.
-6. M6: optimize compute kernels and memory reuse based on M5 measurements.
-7. M7: overlap bounded streaming, preprocessing and transfers with compute
-   where paired measurements justify the additional buffering.
-8. M8: demonstrate a real GPU-local processing workload and stabilize
-   the runtime. Multimedia retrieval is a possible demonstration, not a
+6. [M6: kernel optimization](specs/m6-kernel-optimization.md).
+   Per-stage timestamps, a parallel loss/finiteness reduction, and measured
+   work-group / backward / forward changes. Selected from M5 measurements.
+7. [M7: asynchronous execution and transfer overlap](specs/m7-async-overlap.md).
+   Bound and overlap host-device transfers with compute and remove per-update host
+   waits where paired measurements justify the additional buffering.
+8. [M8: real-world demonstration and v1.0 release](specs/m8-real-world-demo.md).
+   Demonstrate a real GPU-local processing workload, stabilize the public API and
+   publish a v1.0 release. Multimedia retrieval is a possible demonstration, not a
    requirement for a general-purpose framework.
 
 Use measured bottlenecks to prioritize reusable arenas, tiled GEMM and

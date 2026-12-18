@@ -22,6 +22,18 @@ classification and full HIGGS processing. Release is deferred.
 MLP/MSE/SGD vertical slice with bounded replay and device-side scheduling.
 Compact metrics, broader model support and full acceptance remain open.
 
+[M6 kernel optimization](m6-kernel-optimization.md) lowers per-update GPU compute
+time from measured M5 bottlenecks: per-stage timestamps, a parallel loss/finiteness
+reduction, and measured work-group / backward / forward changes.
+
+[M7 asynchronous execution and transfer overlap](m7-async-overlap.md) bounds and
+overlaps host-device transfers with compute and removes per-update host waits from the
+workflow, preserving M4 streaming and M5 resident semantics.
+
+[M8 real-world demonstration and v1.0 release](m8-real-world-demo.md) freezes the
+public API, provides an end-to-end dataset example, and publishes a v1.0 release with
+full evidence.
+
 ## Current requirements
 
 | ID | Contract | Verification |
