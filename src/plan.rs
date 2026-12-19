@@ -513,12 +513,12 @@ impl Work {
         let flight = Arc::new(Flight {
             context: context.clone(),
             value,
-            keepalive: Mutex::new(Some(KeepAlive {
-                _resources: self.resources.clone(),
+            keepalive: Mutex::new(Some(KeepAlive::Compute(Compute {
+                resources: self.resources.clone(),
                 _input: input.buffer.clone(),
                 _target: target.map(|t| t.buffer.clone()),
                 _output: output.buffer.clone(),
-            })),
+            }))),
         });
         *previous = Some(flight.clone());
         output.state = State::Produced(flight.clone());
@@ -540,7 +540,7 @@ fn validate_dispatches(context: &Context, stages: &[Dispatch]) -> Result<()> {
 }
 
 pub(crate) struct Replay {
-    held: KeepAlive,
+    held: Compute,
     previous: Option<Submission>,
     dynamic: [u32; 10],
     tail: u32,
@@ -574,8 +574,8 @@ impl Replay {
             vk::CommandBufferUsageFlags::SIMULTANEOUS_USE,
         )?;
         Ok(Self {
-            held: KeepAlive {
-                _resources: Arc::new(resources),
+            held: Compute {
+                resources: Arc::new(resources),
                 _input: input.buffer.clone(),
                 _target: Some(target.buffer.clone()),
                 _output: output.buffer.clone(),
@@ -603,7 +603,7 @@ impl Replay {
     pub(crate) fn prepare_tail(&mut self, tail: u32) -> Result<()> {
         self.require_complete()?;
         if tail != 0 && tail != self.tail {
-            let resources = &self.held._resources;
+            let resources = &self.held.resources;
             self.tail = 0;
             resources.record(
                 resources.tail.as_ref().expect("tail command buffer"),
@@ -622,7 +622,7 @@ impl Replay {
         if tail != 0 && tail != self.tail {
             return Err(Error::InvalidTraining("resident tail is not prepared"));
         }
-        let resources = &self.held._resources;
+        let resources = &self.held.resources;
         let context = &resources.commands.context;
         let block = vk::CommandBufferSubmitInfo::default().command_buffer(resources.commands.cmd);
         let mut blocks = [block; N];
@@ -633,7 +633,7 @@ impl Replay {
         let submission = Submission(Arc::new(Flight {
             context: Arc::clone(context),
             value,
-            keepalive: Mutex::new(Some(self.held.clone())),
+            keepalive: Mutex::new(Some(KeepAlive::Compute(self.held.clone()))),
         }));
         self.previous = Some(Submission(Arc::clone(&submission.0)));
         Ok(submission)
@@ -697,12 +697,25 @@ impl Plan {
     }
 }
 
+/// Resources that must outlive a submission until the timeline proves it landed.
 #[derive(Clone)]
-struct KeepAlive {
-    _resources: Arc<Resources>,
+struct Compute {
+    resources: Arc<Resources>,
     _input: Arc<Buffer>,
     _target: Option<Arc<Buffer>>,
     _output: Arc<Buffer>,
+}
+
+#[derive(Clone)]
+enum KeepAlive {
+    /// Held only to keep the plan's resources and buffers alive until completion.
+    #[allow(dead_code)]
+    Compute(Compute),
+    /// M7 SYNC-07a: a transfer's buffers stay alive until the copy lands.
+    Transfer {
+        _source: Arc<Buffer>,
+        _destination: Arc<Buffer>,
+    },
 }
 
 pub(crate) struct Flight {
@@ -712,6 +725,23 @@ pub(crate) struct Flight {
 }
 
 impl Flight {
+    /// Ticket for a copy submitted on the shared timeline (M7 SYNC-07a).
+    pub(crate) fn for_transfer(
+        context: &Arc<Context>,
+        value: u64,
+        source: Arc<Buffer>,
+        destination: Arc<Buffer>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            context: Arc::clone(context),
+            value,
+            keepalive: Mutex::new(Some(KeepAlive::Transfer {
+                _source: source,
+                _destination: destination,
+            })),
+        })
+    }
+
     pub(crate) fn require_complete(&self) -> Result<()> {
         let mut held = match self.keepalive.try_lock() {
             Ok(held) => held,
@@ -753,11 +783,16 @@ impl Drop for Flight {
     }
 }
 
-pub struct Submission(Arc<Flight>);
+pub struct Submission(pub(crate) Arc<Flight>);
 
 impl Submission {
     pub fn wait(&self) -> Result<()> {
         self.0.wait()
+    }
+
+    /// The shared-timeline value this submission signals; reaching it proves completion.
+    pub(crate) fn value(&self) -> u64 {
+        self.0.value
     }
 }
 

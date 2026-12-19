@@ -269,4 +269,54 @@ mod tests {
         assert_eq!(device.validation_errors(), 0);
         Ok(())
     }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan GPU"]
+    fn async_slots_hold_multiple_uploads_in_flight() -> Result<()> {
+        let device = Device::new(DeviceOptions {
+            validation: std::env::var_os("VKTENSOR_VALIDATION").is_some(),
+            ..DeviceOptions::default()
+        })?;
+        const SLOTS: usize = 4;
+        const ELEMENTS: usize = 16;
+        let bytes = (ELEMENTS * 4) as u64;
+        let staging_bytes = Staging::estimate(&device, bytes)?;
+        let mut staging = Staging::with_slots(&device, bytes, SLOTS)?;
+        // Every slot reserves its staging buffer up front, so the ring's footprint is
+        // exactly SLOTS times the single-slot estimate.
+        assert_eq!(staging.allocated_bytes(), SLOTS * staging_bytes);
+        let values: Vec<f32> = (0..ELEMENTS).map(|i| i as f32).collect();
+        let mut dsts = Vec::with_capacity(SLOTS);
+        for _ in 0..SLOTS {
+            dsts.push(device.empty([ELEMENTS])?);
+        }
+        let before = device.counters();
+        // Exactly SLOTS tickets in flight at once: the ring holds all of them without
+        // returning Busy, and each ticket proves its copy landed before the slot reuses.
+        let mut tickets = Vec::with_capacity(SLOTS);
+        for dst in &mut dsts {
+            tickets.push(staging.upload_ticket(dst, &values, false)?);
+        }
+        for ticket in &tickets {
+            ticket.wait()?;
+        }
+        let after = device.counters();
+        assert_eq!(
+            after.uploaded_tensor_bytes - before.uploaded_tensor_bytes,
+            (SLOTS as u64) * bytes
+        );
+        assert_eq!(
+            after.transfer_submissions - before.transfer_submissions,
+            SLOTS as u64
+        );
+        for dst in &dsts {
+            assert_eq!(dst.download()?, values);
+        }
+        let end = device.counters();
+        assert_eq!(
+            end.downloaded_tensor_bytes - after.downloaded_tensor_bytes,
+            (SLOTS as u64) * bytes
+        );
+        Ok(())
+    }
 }

@@ -1,10 +1,11 @@
 use crate::{
     Device, Error, Result,
     device::{Commands, Context},
-    plan::Flight,
+    plan::{Flight, Submission},
 };
 use ash::vk;
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     ptr,
     sync::{Arc, atomic::Ordering::Relaxed},
@@ -248,37 +249,34 @@ impl Drop for Mapping<'_> {
     }
 }
 
-fn copy(src: &Arc<Buffer>, dst: &Arc<Buffer>, download: bool) -> Result<()> {
-    copy_region(src, dst, download, 0, src.bytes)
-}
-
 fn copy_region(
+    commands: &Commands,
     src: &Arc<Buffer>,
     dst: &Arc<Buffer>,
     download: bool,
     src_offset: u64,
     bytes: u64,
-) -> Result<()> {
-    submit_copy(
-        &mut Some(Commands::new(&src.context)?),
-        src,
-        dst,
-        download,
-        src_offset,
-        bytes,
-    )
+) -> Result<Submission> {
+    submit_copy(commands, src, dst, download, src_offset, bytes)
 }
 
+fn copy(src: &Arc<Buffer>, dst: &Arc<Buffer>, download: bool) -> Result<()> {
+    let commands = Commands::new(&src.context)?;
+    let ticket = copy_region(&commands, src, dst, download, 0, src.bytes)?;
+    ticket.wait()
+}
+
+/// Record and submit one copy on the shared timeline. The returned ticket completes
+/// when the copy lands; waiting is the caller's choice (M7 SYNC-07a).
 fn submit_copy(
-    slot: &mut Option<Commands>,
+    commands: &Commands,
     src: &Arc<Buffer>,
     dst: &Arc<Buffer>,
     download: bool,
     src_offset: u64,
     bytes: u64,
-) -> Result<()> {
+) -> Result<Submission> {
     let context = &src.context;
-    let commands = slot.as_ref().ok_or(Error::Busy)?;
     commands.begin()?;
     let cmd = commands.cmd;
     context.barrier(
@@ -316,20 +314,51 @@ fn submit_copy(
         &context.metrics.uploaded
     };
     count.fetch_add(bytes, Relaxed);
-    let result = context.wait(value);
-    if let Err(error) = &result
-        && !matches!(error, Error::DeviceLost)
-    {
-        // A failed wait is not evidence that the queue has stopped using these handles.
-        std::mem::forget((slot.take(), src.clone(), dst.clone()));
-    }
-    result
+    // Keep the copy's buffers alive until the timeline proves it landed.
+    Ok(Submission(Flight::for_transfer(
+        context,
+        value,
+        src.clone(),
+        dst.clone(),
+    )))
 }
 
-/// One synchronous staging allocation shared by uploads and readbacks.
+/// A bounded ring of `N` staging slots shared by uploads and readbacks.
+///
+/// M7 SYNC-07a: `upload_ticket`/`read` submit a copy on the shared timeline and
+/// return a completion ticket instead of blocking; a slot may be reused only after
+/// its ticket's timeline value is reached. With `N = 1` every ticket is waited
+/// before the next transfer, so behavior matches the former synchronous slot.
 pub(crate) struct Staging {
-    commands: Option<Commands>,
+    slots: Vec<Slot>,
+    in_flight: VecDeque<(u64, usize)>,
+}
+
+struct Slot {
+    context: Arc<Context>,
+    commands: Commands,
     buffer: Arc<Buffer>,
+}
+
+impl Slot {
+    fn new(context: &Arc<Context>, bytes: u64) -> Result<Self> {
+        Ok(Self {
+            context: Arc::clone(context),
+            commands: Commands::new(context)?,
+            buffer: Arc::new(Buffer::staging(context, bytes, Staging::usage())?),
+        })
+    }
+
+    fn submit_copy(
+        &self,
+        src: &Arc<Buffer>,
+        dst: &Arc<Buffer>,
+        download: bool,
+        src_offset: u64,
+        bytes: u64,
+    ) -> Result<Submission> {
+        submit_copy(&self.commands, src, dst, download, src_offset, bytes)
+    }
 }
 
 impl Staging {
@@ -349,28 +378,70 @@ impl Staging {
     }
 
     pub(crate) fn new(device: &Device, bytes: u64) -> Result<Self> {
-        Ok(Self {
-            commands: Some(Commands::new(&device.0)?),
-            buffer: Arc::new(Buffer::staging(&device.0, bytes, Self::usage())?),
-        })
+        Self::with_slots(device, bytes, 1)
     }
 
     pub(crate) fn allocated_bytes(&self) -> usize {
-        self.buffer.allocated_bytes()
+        self.slots
+            .iter()
+            .map(|slot| slot.buffer.allocated_bytes())
+            .sum()
+    }
+
+    pub(crate) fn with_slots(device: &Device, bytes: u64, slots: usize) -> Result<Self> {
+        let slots = if (1..=8).contains(&slots) { slots } else { 1 };
+        let slots = (0..slots)
+            .map(|_| Slot::new(&device.0, bytes))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            slots,
+            in_flight: VecDeque::new(),
+        })
+    }
+    /// Reclaim a slot whose transfer has completed (non-blocking timeline polls),
+    /// else any idle slot, else `Busy` when all `N` copies are in flight.
+    fn take_slot(&mut self) -> Result<usize> {
+        let mut position = 0;
+        while position < self.in_flight.len() {
+            let (value, slot) = self.in_flight[position];
+            let context = &self.slots[slot].context;
+            if context.complete(value)? {
+                self.in_flight.remove(position);
+                return Ok(slot);
+            }
+            position += 1;
+        }
+        for index in 0..self.slots.len() {
+            if !self.in_flight.iter().any(|(_, slot)| *slot == index) {
+                return Ok(index);
+            }
+        }
+        Err(Error::Busy)
     }
 
     pub(crate) fn upload(&mut self, dst: &mut Tensor, values: &[f32], labels: bool) -> Result<()> {
-        dst.on(&self.buffer.context)?;
+        let ticket = self.upload_ticket(dst, values, labels)?;
+        ticket.wait()
+    }
+
+    /// Asynchronous variant: the ticket completes on the shared timeline, and queue
+    /// ordering makes the destination usable by later submissions without a host wait.
+    /// The slot stays reserved until the timeline proves the copy landed.
+    pub(crate) fn upload_ticket(
+        &mut self,
+        dst: &mut Tensor,
+        values: &[f32],
+        labels: bool,
+    ) -> Result<Submission> {
+        dst.on(&self.slots[0].context)?;
         dst.output_available()?;
         let bytes = size_of_val(values) as u64;
-        if bytes == 0 || bytes > self.buffer.bytes || bytes > dst.buffer.bytes {
+        if bytes == 0 || bytes > self.slots[0].buffer.bytes || bytes > dst.buffer.bytes {
             return Err(Error::Shape("upload must fit the transfer slot"));
         }
-        if self.commands.is_none() {
-            return Err(Error::Busy);
-        }
+        let slot = self.take_slot()?;
         {
-            let mapped = self.buffer.map()?;
+            let mapped = self.slots[slot].buffer.map()?;
             if labels {
                 for (i, &label) in values.iter().enumerate() {
                     unsafe { mapped.data.cast::<u32>().add(i).write(label as u32) };
@@ -387,23 +458,18 @@ impl Staging {
             mapped.sync(true)?;
         }
         dst.state = State::Empty;
-        submit_copy(
-            &mut self.commands,
-            &self.buffer,
-            &dst.buffer,
-            false,
-            0,
-            bytes,
-        )?;
+        let source = self.slots[slot].buffer.clone();
+        let ticket = self.slots[slot].submit_copy(&source, &dst.buffer, false, 0, bytes)?;
+        self.in_flight.push_back((ticket.value(), slot));
         dst.state = State::Ready;
-        Ok(())
+        Ok(ticket)
     }
 
     pub(crate) fn read(&mut self, src: &Tensor, offset: usize, dst: &mut [f32]) -> Result<()> {
-        src.on(&self.buffer.context)?;
+        src.on(&self.slots[0].context)?;
         let bytes = size_of_val(dst) as u64;
         if dst.is_empty()
-            || bytes > self.buffer.bytes
+            || bytes > self.slots[0].buffer.bytes
             || offset > src.shape.len()
             || dst.len() > src.shape.len() - offset
         {
@@ -412,15 +478,21 @@ impl Staging {
             ));
         }
         src.wait_ready()?;
-        submit_copy(
-            &mut self.commands,
-            &src.buffer,
-            &self.buffer,
+        let slot = self.take_slot()?;
+        let source = src.buffer.clone();
+        let destination = self.slots[slot].buffer.clone();
+        let ticket = self.slots[slot].submit_copy(
+            &source,
+            &destination,
             true,
             (offset * size_of::<f32>()) as u64,
             bytes,
         )?;
-        let mapped = self.buffer.map()?;
+        self.in_flight.push_back((ticket.value(), slot));
+        // The host reads the slot, so this transfer waits for its ticket; the
+        // reservation stays tracked so a failed wait keeps the slot out of use.
+        ticket.wait()?;
+        let mapped = self.slots[slot].buffer.map()?;
         mapped.sync(false)?;
         unsafe { ptr::copy_nonoverlapping(mapped.data.cast::<f32>(), dst.as_mut_ptr(), dst.len()) };
         Ok(())
@@ -491,13 +563,16 @@ impl Tensor {
             bytes,
             vk::BufferUsageFlags::TRANSFER_DST,
         )?);
-        copy_region(
+        let commands = Commands::new(&self.buffer.context)?;
+        let ticket = copy_region(
+            &commands,
             &self.buffer,
             &staging,
             true,
             (range.start * size_of::<f32>()) as u64,
             bytes,
         )?;
+        ticket.wait()?;
         let mapped = staging.map()?;
         mapped.sync(false)?;
         let mut values = vec![0.0f32; range.len()];

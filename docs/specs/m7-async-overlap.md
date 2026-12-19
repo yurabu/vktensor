@@ -1,7 +1,11 @@
 # M7: Asynchronous execution and transfer overlap
 
 **Status:** Draft — corrected during development. Depends on M6 (per-stage instrumentation
-and kernel time) and M5 (the resident scheduler). Not yet implemented.
+and kernel time) and M5 (the resident scheduler). **SYNC-07a** is implemented and builds
+cleanly; it is pending GPU verification (there is no physical GPU in the authoring
+environment). **SYNC-07b**, **SYNC-07c**, **SYNC-07d** and **OBS-07** are not yet
+implemented; see the decision note under SYNC-07b and the [verification
+status](#verification-status).
 
 ## Outcome
 
@@ -49,6 +53,16 @@ completes.
 rows/s and correctness (parameters, validation, test) are unchanged from the
 [M4 STREAM-04](m4-scalable-training.md#stream-04-resident-and-bounded-execution) reference.
 
+**Decision (deferred):** on the default single shared-queue the timeline serializes every
+submission, so the chunk `k+1` upload cannot physically run while the chunk `k` compute
+runs — it queues behind it. Overlap only materializes once the per-batch host `wait()` is
+removed (**SYNC-07c**), leaving work queued, or a separate `TRANSFER` queue is used
+(**SYNC-07d**). The streaming workflow also single-buffers the feature tensor, so
+double-buffering the next chunk into the same tensor the current chunk reads would be a
+data race. 07b is therefore deferred until 07c (or 07d) lands and is measured on the
+reference GPU; the bounded slot ring from 07a already submits transfers and compute as
+independent, timeline-ordered work, so no slot-recycling risk is introduced by deferring.
+
 ### SYNC-07c: Queue training across the workflow
 
 Remove the per-update `wait()` from the workflow training loop where the M5 resident path
@@ -93,5 +107,15 @@ beyond the bounded slot count. Mark missing hardware or queue capabilities **unv
 
 ## Verification status
 
-Not implemented. Requires M6 per-stage data and a reference GPU to measure overlap; all
-results are **unverified** until run on hardware.
+**SYNC-07a** is implemented: `Staging` is a bounded ring of up to eight staging buffers
+(`Staging::new` keeps `N = 1` for byte-identical behavior) and `upload`/`read` submit on
+the shared timeline and return a completion ticket; a slot is reused only after its
+ticket reaches the timeline, and `Busy` is returned only when all `N` copies are in
+flight. The `uploaded_tensor_bytes` / `downloaded_tensor_bytes` / `transfer_submissions`
+counters are incremented in the single `submit_copy` path, so they stay accurate.
+Build-only verification passes in the authoring environment (`cargo build`,
+`cargo clippy --all-targets`, the CPU test suite, `cargo fmt --check`); the GPU tests
+(`reuse_uploads_and_readbacks` and the new
+`async_slots_hold_multiple_uploads_in_flight`, both `#[ignore]`) are **unverified** until
+run on a physical GPU. **SYNC-07b**, **SYNC-07c**, **SYNC-07d** and **OBS-07** remain
+**unverified** and require the reference GPU to measure overlap.
