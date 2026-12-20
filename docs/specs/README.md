@@ -34,6 +34,12 @@ workflow, preserving M4 streaming and M5 resident semantics.
 public API, provides an end-to-end dataset example, and publishes a v1.0 release with
 full evidence.
 
+The [next development steps](roadmap.md) order the post-M8 work: the C1 tiled GEMM
+first, then the first application vertical (deeper MLP/autoencoder or a small CNN),
+then the video and 3D verticals. They also keep the extension menu, the application-fit
+verdicts and the explicit non-goals. Each step becomes its own milestone specification
+before implementation.
+
 ## Current requirements
 
 | ID | Contract | Verification |

@@ -1,7 +1,10 @@
 # M8: Real-world demonstration and v1.0 release
 
-**Status:** Draft — corrected during development. Depends on M6 (kernel) and M7 (overlap).
-Not yet implemented.
+**Status:** Draft — corrected during development. The next milestone to implement.
+[M6](m6-kernel-optimization.md) (OBS-06, KERN-06d) and
+[M7 SYNC-07a](m7-async-overlap.md#sync-07a-asynchronous-transfer-slots) are implemented
+and pending GPU verification; M7 07b is deferred by a written decision, and 07c/07d are
+not required for M8. M8 itself is not yet implemented.
 
 ## Outcome
 
@@ -78,6 +81,15 @@ STAB-08c evidence.
 2. **DEMO-08:** the end-to-end example.
 3. **API-08:** documentation.
 4. **RELEASE-08:** version, tag, publish, and the release evidence.
+
+## Next development steps after M8
+
+M8 is the last step that only stabilizes what exists. The post-v1.0 work is ordered in
+the [next development steps](roadmap.md): the C1 tiled GEMM first (foundational,
+measured from OBS-06), then the first application vertical (deeper MLP/autoencoder or a
+small CNN), then the video and 3D verticals. Those steps are not M8 scope: each becomes
+its own milestone specification with its own acceptance criterion before
+implementation.
 
 ## Verification status
 
