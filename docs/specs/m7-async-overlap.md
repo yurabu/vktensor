@@ -1,10 +1,9 @@
 # M7: Asynchronous execution and transfer overlap
 
 **Status:** Draft — corrected during development. Depends on M6 (per-stage instrumentation
-and kernel time) and M5 (the resident scheduler). **SYNC-07a** is implemented and builds
-cleanly; it is pending GPU verification (there is no physical GPU in the authoring
-environment). **SYNC-07b**, **SYNC-07c**, **SYNC-07d** and **OBS-07** are not yet
-implemented; see the decision note under SYNC-07b and the [verification
+and M5 (the resident scheduler). **SYNC-07a** is implemented and verified on the Intel
+Arc Pro B50 reference GPU. **SYNC-07b**, **SYNC-07c**, **SYNC-07d** and **OBS-07** are
+not yet implemented; see the decision note under SYNC-07b and the [verification
 status](#verification-status).
 
 ## Outcome
@@ -113,9 +112,9 @@ the shared timeline and return a completion ticket; a slot is reused only after 
 ticket reaches the timeline, and `Busy` is returned only when all `N` copies are in
 flight. The `uploaded_tensor_bytes` / `downloaded_tensor_bytes` / `transfer_submissions`
 counters are incremented in the single `submit_copy` path, so they stay accurate.
-Build-only verification passes in the authoring environment (`cargo build`,
-`cargo clippy --all-targets`, the CPU test suite, `cargo fmt --check`); the GPU tests
-(`reuse_uploads_and_readbacks` and the new
-`async_slots_hold_multiple_uploads_in_flight`, both `#[ignore]`) are **unverified** until
-run on a physical GPU. **SYNC-07b**, **SYNC-07c**, **SYNC-07d** and **OBS-07** remain
-**unverified** and require the reference GPU to measure overlap.
+
+Verified on the Intel Arc Pro B50 reference GPU: `reuse_uploads_and_readbacks` and
+`async_slots_hold_multiple_uploads_in_flight` pass with `--test-threads=1`, and the
+`m4_workflow` and `m5_workflow` integration suites stay green, confirming the `N = 1`
+regression gate. **SYNC-07b** remains deferred by the written decision above;
+**SYNC-07c**, **SYNC-07d** and **OBS-07** are not required for M8 and remain open.

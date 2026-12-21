@@ -214,9 +214,10 @@ void main() {
         }
         A[count + index] = p.classes == 0u ? sum * (2.0 / float(valid * p.o)) : sum;
     } else if (p.op == 5u) {
-        // KERN-06d: the loss is a fixed term set and the reject decision is a boolean
-        // OR over the finite-flags, so the whole work group combines them with a
-        // shared-memory tree reduction. No floating-point atomics are used.
+        // KERN-06d: the loss is a fixed term set and the reject decision is the AND of
+        // the per-thread finite-flags (1 means every parameter this thread touched is
+        // finite), so the whole work group combines them with a shared-memory tree
+        // reduction. No floating-point atomics are used.
         uint tid = j + 8u * i;
         float loss = 0.0;
         if (p.classes == 0u) {

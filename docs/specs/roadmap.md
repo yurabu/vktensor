@@ -10,6 +10,13 @@ criterion and explicit exclusions before implementation, per the
 milestone; the steps after it are ordered here. Re-score this plan when the OBS-06
 per-op map and the M7 overlap measurements land on the reference GPU.
 
+**Re-score note (reference GPU):** the OBS-06 per-stage map has been captured on the
+Intel Arc Pro B50 reference GPU together with the KERN-06d verification (M6). On the
+test fixture every training op costs 4-8 microseconds per update and no op dominates, so
+the per-op map does not change the ordering: tiled GEMM / the general compute
+abstraction (C1) stays after the public-surface and release work (M8), and M7 overlap
+(07b/07c/07d) remains unmeasured because those items are not implemented.
+
 ## Starting point
 
 The source of truth is the code and the [architecture](../architecture.md); this

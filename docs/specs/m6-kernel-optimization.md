@@ -1,11 +1,10 @@
 # M6: Kernel optimization
 
 **Status:** Draft — corrected during development. [OBS-06](#obs-06-per-stage-instrumentation)
-and [KERN-06d](#kern-06d-parallel-loss-and-finiteness) are implemented in this change and
-pending GPU verification (there is no physical GPU in the authoring environment; see
-[verification status](#verification-status)). The remaining items are selected and sized
-from the M4/M5 measurements and the OBS-06 per-stage breakdown, then applied one at a time
-on a reference GPU.
+and [KERN-06d](#kern-06d-parallel-loss-and-finiteness) are implemented and verified on the
+Intel Arc Pro B50 reference GPU (see [verification status](#verification-status)). The
+remaining items are selected and sized from the M4/M5 measurements and the OBS-06
+per-stage breakdown, then applied one at a time on the reference GPU.
 
 ## Outcome
 
@@ -79,12 +78,14 @@ update it serially scans `valid * o` output elements for the loss, then `count`
 parameters for the candidate finiteness check. This is the largest per-step serial cost.
 Parallelize it as an order-independent reduction:
 
-- Sum the loss terms and OR the finite-flags over disjoint index ranges across a work
-  group, combine with a local-memory (shared) reduction, and OR the flags. The accept/
-  reject decision is a boolean OR over the finite-flags, so it is order-independent and
-  bit-exact. The reported loss is a fixed set of terms reduced without floating-point
-  atomics; its partial-sum ordering may differ from the serial reference within the
-  documented FP32 tolerance (and is discarded, not written, on the resident path).
+- Sum the loss terms and AND the per-thread finite-flags (1 means "every parameter this
+  thread touched is finite") over disjoint index ranges across a work group, combining
+  them with a local-memory (shared) reduction. The combined flag is the AND of all
+  threads, so the accept/reject decision (reject if any flag is 0) is order-independent
+  and bit-exact. The reported loss is a fixed set of terms reduced without
+  floating-point atomics; its partial-sum ordering may differ from the serial reference
+  within the documented FP32 tolerance (and is discarded, not written, on the resident
+  path).
 - Write the loss and the rejection latch from the single root thread, preserving the
   control-record semantics: the resident path writes `Y[2]/Y[3]` only on rejection and
   never writes the accepted step (that is op-9); the non-resident path writes
@@ -182,13 +183,21 @@ reduces the measured per-stage or end-to-end time with unchanged REG-06.
 
 ## Verification status
 
-In the authoring environment there is **no physical GPU**, so all GPU tests remain
-`#[ignore]` and every GPU result above is **unverified**. What is verified here is
-compile-time only: `cargo build` (the naga build script parses and validates both
-`RESIDENT` and non-`RESIDENT` compilations of `training.comp` to SPIR-V) and the CPU test
-suite. The OBS-06 instrumentation and the KERN-06d parallel reduction are implemented and
-build cleanly; they must be re-verified on the reference GPU before any PERF-06 gate is
-reported as passing.
+Verified on the Intel Arc Pro B50 reference GPU: all 13 `#[ignore]`-d library GPU tests
+pass with `--test-threads=1`, including the OBS-06 per-stage breakdown
+(`m6_per_stage_breakdown`) and the KERN-06d rejection regression
+(`m3_adamw_decay_and_rejected_update`), and the `vulkan_forward`, `m4_workflow` and
+`m5_workflow` integration suites pass. The CPU gate (build, clippy, fmt, 14 host tests)
+is clean. GPU verification exposed a real defect in the KERN-06d implementation: the
+per-thread finite-flags were combined with OR instead of AND, so a single non-finite
+parameter could be masked by finite threads; the fix is the AND reduction required
+above, and `m3_adamw_decay_and_rejected_update` now guards it. The OBS-06 per-stage map
+on the test fixture (512 rows, batch 256, 32 hidden, 2 outputs, 20 updates) is
+gather 0.008 ms, forward 0.005 ms, output 0.005 ms, hidden gradient 0.004 ms, backward
+0.006 ms, loss/finiteness 0.005 ms, update 0.004 ms, total 0.037 ms: no single op
+dominates, and the loss/finiteness stage that KERN-06d parallelized costs on par with
+the others. KERN-06a/06c/06b remain unstarted; they are selected only where a per-op
+map on a production workload justifies them.
 
 ## Follow-up work, not release gates
 

@@ -3,8 +3,13 @@
 **Status:** Draft — corrected during development. The next milestone to implement.
 [M6](m6-kernel-optimization.md) (OBS-06, KERN-06d) and
 [M7 SYNC-07a](m7-async-overlap.md#sync-07a-asynchronous-transfer-slots) are implemented
-and pending GPU verification; M7 07b is deferred by a written decision, and 07c/07d are
-not required for M8. M8 itself is not yet implemented.
+and verified on the Intel Arc Pro B50 reference GPU; M7 07b is deferred by a written
+decision, and 07c/07d are not required for M8. M8 itself is not yet implemented.
+
+**Version decision:** M8 is the synchronization point for the M1-M7 surface: it freezes
+the public API, lands the end-to-end demonstration, and records the release evidence.
+The `1.0.0` version bump, tag and crate publication are deferred by decision and are not
+part of this milestone.
 
 ## Outcome
 
@@ -59,14 +64,18 @@ Write the public API docs (crate-level overview, the workflow, the resident path
 checkpoint format, and a quick-start). Update [docs/architecture.md](../architecture.md)
 so the M1-M8 evolution and the current public surface are accurate.
 
-### RELEASE-08: Release
+### RELEASE-08: Release evidence (version assignment deferred)
 
-- Bump to `1.0.0`, tag, and publish (crates.io and/or git tag) with a changelog.
+- The `1.0.0` version bump, tag and crates.io publication are deferred by decision; this
+  item collects the evidence a later release needs.
 - Publish exact commands, revision, hardware, build flags, dataset checksums, split ids,
   per-run metrics and report checksums; keep large data and generated checkpoints out of
   source control.
 - Pass formatting, strict Clippy, the CPU tests, and the M1-M8 GPU correctness suites with
   Khronos synchronization validation. Mark missing inputs or hardware **unverified**.
+- Add the missing crate metadata to `Cargo.toml` (`description`, `license`, `repository`,
+  `documentation`, `keywords`, `categories`) so a future `cargo publish` needs no code
+  changes.
 
 ## Measurement and acceptance
 
@@ -80,7 +89,7 @@ STAB-08c evidence.
 1. **STAB-08a/b:** freeze the API and close the error-path gaps.
 2. **DEMO-08:** the end-to-end example.
 3. **API-08:** documentation.
-4. **RELEASE-08:** version, tag, publish, and the release evidence.
+4. **RELEASE-08:** the release evidence (version bump, tag and publish are deferred).
 
 ## Next development steps after M8
 

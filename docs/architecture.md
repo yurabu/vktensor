@@ -11,7 +11,13 @@ reference benchmarks passed on Intel Arc Pro B50; release is deferred.
 The [M5 vertical slice](specs/m5-gpu-resident-execution.md#implemented-vertical-slice)
 replays bounded MLP/MSE/SGD blocks on a bound dataset. It keeps Vulkan replay
 and retirement separate from training policy, and shares the M4 training
-kernels and state layout. Full M5 acceptance and later milestones remain open.
+kernels and state layout.
+[M6](specs/m6-kernel-optimization.md) adds per-stage timestamp
+instrumentation and the parallel loss/finiteness reduction;
+[M7](specs/m7-async-overlap.md) bounds host-device transfers in an
+asynchronous staging ring. Both are verified on the same Intel Arc Pro B50
+reference GPU. [M8](specs/m8-real-world-demo.md) freezes the public API and
+lands the end-to-end demonstration; the version assignment is deferred.
 See the [crate specification](specs/README.md) for current requirements.
 
 ## Design goal
@@ -191,6 +197,7 @@ subgroup width 32.
   memory, evaluate direct host-visible device-local allocations. Flush and invalidate
   non-coherent mappings with the required atom alignment. Device-local
   placement is a preference, not a guarantee against driver eviction.
+  (M7 SYNC-07a implemented the ring: up to eight slots, default one.)
 - Use one compute queue. Track transfer, compute and host hazards.
   Use synchronization2 barriers within submissions and timeline values for
   retirement. Reuse command buffers only when recorded bindings are valid.
