@@ -421,7 +421,12 @@ impl Staging {
 
     pub(crate) fn upload(&mut self, dst: &mut Tensor, values: &[f32], labels: bool) -> Result<()> {
         let ticket = self.upload_ticket(dst, values, labels)?;
-        ticket.wait()
+        let value = ticket.value();
+        ticket.wait()?;
+        // A successful wait proves the copy landed, so release the reservation:
+        // the next take_slot can reuse this slot without a redundant poll.
+        self.in_flight.retain(|(v, _)| *v != value);
+        Ok(())
     }
 
     /// Asynchronous variant: the ticket completes on the shared timeline, and queue
@@ -488,13 +493,18 @@ impl Staging {
             (offset * size_of::<f32>()) as u64,
             bytes,
         )?;
-        self.in_flight.push_back((ticket.value(), slot));
+        let value = ticket.value();
+        self.in_flight.push_back((value, slot));
         // The host reads the slot, so this transfer waits for its ticket; the
         // reservation stays tracked so a failed wait keeps the slot out of use.
         ticket.wait()?;
         let mapped = self.slots[slot].buffer.map()?;
         mapped.sync(false)?;
         unsafe { ptr::copy_nonoverlapping(mapped.data.cast::<f32>(), dst.as_mut_ptr(), dst.len()) };
+        // The host has read the slot and the copy has landed, so release the
+        // reservation; the next take_slot reuses it without a redundant poll.
+        self.in_flight
+            .retain(|(v, used)| !(*v == value && *used == slot));
         Ok(())
     }
 }

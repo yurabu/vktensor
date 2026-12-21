@@ -777,15 +777,15 @@ fn training_relu_zero_rejected_steps_and_xor() {
 #[ignore = "requires a physical Vulkan GPU"]
 fn m6_per_stage_breakdown() {
     let device = hardware();
-    let x = device.upload([2, 2], &X).unwrap();
-    let t = device.upload([2, 1], &T).unwrap();
+    let x = device.upload([3, 2], &X).unwrap();
+    let t = device.upload([3, 2], &T).unwrap();
     let batch = Batch {
         start: 0,
-        stride: 2,
-        valid: 2,
+        stride: 1,
+        valid: 3,
     };
     let mut loss = device.empty([1]).unwrap();
-    let mut plan = TrainingPlan::new(&device, TrainingModel::Mlp, 4, 2, 3, 1, &MLP).unwrap();
+    let mut plan = TrainingPlan::new(&device, TrainingModel::Mlp, 3, 2, 3, 2, &MLP).unwrap();
     plan.enable_timing().unwrap();
     let work = plan.step(&x, &t, batch, 0.01, &mut loss).unwrap();
     work.wait().unwrap();

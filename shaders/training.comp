@@ -247,7 +247,9 @@ void main() {
         for (uint stride = 32u; stride > 0u; stride >>= 1u) {
             if (tid < stride) {
                 partialLoss[tid] += partialLoss[tid + stride];
-                partialOk[tid] |= partialOk[tid + stride];
+                // `partialOk` holds 1 for "this thread's parameters are all finite",
+                // so the combined flag is the AND of every thread, not the OR.
+                partialOk[tid] &= partialOk[tid + stride];
             }
             barrier();
         }
