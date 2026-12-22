@@ -10,14 +10,19 @@ use crate::{Error, Result, random::Rng};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The three fixed partitions of a dataset, in file order.
 pub enum Split {
+    /// Training rows.
     Train,
+    /// Validation rows (early stopping and best-epoch selection).
     Validation,
+    /// Held-out test rows, scored once at the end.
     Test,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Order {
+    /// Source order: rows in file position.
     Sequential,
     /// Fisher-Yates v1, independently within each partition-local chunk.
     /// Changing chunk size changes the permutation. This is not global shuffle.
@@ -28,24 +33,33 @@ pub enum Order {
 }
 
 #[derive(Clone, Debug)]
+/// How a table column is identified.
 pub enum Column {
     /// Zero-based, for headerless input.
     Index(usize),
+    /// Header name, when `Schema::header` is set.
     Name(String),
 }
 
 #[derive(Clone, Debug)]
+/// The modeling task.
 pub enum Task {
+    /// One numeric target column; the workflow fits MSE.
     Regression,
     /// Empty means infer lexicographic order from training labels.
     Classification(Vec<String>),
 }
 
 #[derive(Clone, Debug)]
+/// Column selection, task and partitioning for a table source.
 pub struct Schema {
+    /// Whether the first row is a header named by `Column::Name`.
     pub header: bool,
+    /// Feature columns, in order; this order defines the input layout.
     pub features: Vec<Column>,
+    /// The single target column.
     pub target: Column,
+    /// The task; classification may fix the class order.
     pub task: Task,
 }
 
@@ -66,13 +80,22 @@ enum Source {
 /// Training-fitted metadata and a reopenable source. Counts use `Split` order.
 #[derive(Debug)]
 pub struct Dataset {
+    /// Ordered feature names; length is the input width.
     pub features: Vec<String>,
+    /// Ordered class names; empty for regression.
     pub classes: Vec<String>,
+    /// Per-feature training means used by normalization.
     pub means: Vec<f32>,
+    /// Per-feature training scales (positive) used by normalization.
     pub scales: Vec<f32>,
+    /// Row counts per [`Split`], in order.
     pub counts: [usize; 3],
+    /// Per-split counts of each class, in `classes` order; empty for regression.
     pub class_counts: [Vec<usize>; 3],
+    /// Content fingerprint of the source; compare before resuming a run.
     pub fingerprint: u64,
+    /// Identity of the partitioning and seed; combine with the workflow
+    /// split id before resuming a run.
     pub split_id: u64,
     source: Source,
 }

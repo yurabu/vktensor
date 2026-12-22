@@ -12,9 +12,12 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A validated rank-1 (`[n]`) or rank-2 (`[rows, cols]`) FP32 layout.
+/// Both dimensions are positive and the element count fits u32 and address limits.
 pub struct Shape([usize; 2]);
 
 impl Shape {
+    /// Validate one or two positive dimensions.
     pub fn new(dims: &[usize]) -> Result<Self> {
         let shape = match *dims {
             [n] if n != 0 => Self([n, 0]),
@@ -32,10 +35,12 @@ impl Shape {
         Ok(shape)
     }
 
+    /// Element count: `n` for rank 1, `rows * cols` for rank 2.
     pub fn len(self) -> usize {
         self.0[0] * self.0[1].max(1)
     }
 
+    /// Always false: every shape holds at least one element.
     pub fn is_empty(self) -> bool {
         false
     }
@@ -509,6 +514,10 @@ impl Staging {
     }
 }
 
+/// A GPU-resident FP32 tensor: a device-local buffer, a [`Shape`] and the
+/// submission that last wrote it. Tensors are shared by reference; a tensor
+/// from one device cannot be combined with a plan or buffer from another
+/// ([`crate::Error::DeviceMismatch`]).
 pub struct Tensor {
     pub(crate) buffer: Arc<Buffer>,
     shape: Shape,
@@ -522,6 +531,7 @@ pub(crate) enum State {
 }
 
 impl Tensor {
+    /// The tensor layout.
     pub fn shape(&self) -> Shape {
         self.shape
     }
@@ -548,6 +558,8 @@ impl Tensor {
         Ok(())
     }
 
+    /// Wait for pending work and copy every element to the host, row-major.
+    /// Fails with [`crate::Error::Uninitialized`] for an unwritten tensor.
     pub fn download(&self) -> Result<Vec<f32>> {
         self.download_range(0..self.shape.len())
     }
@@ -594,6 +606,8 @@ impl Tensor {
 }
 
 impl Device {
+    /// Allocate an uninitialized device tensor of the given shape.
+    /// Use it only as a plan output or after a write completes.
     pub fn empty(&self, dims: impl AsRef<[usize]>) -> Result<Tensor> {
         let shape = Shape::new(dims.as_ref())?;
         Ok(Tensor {
@@ -603,6 +617,8 @@ impl Device {
         })
     }
 
+    /// Copy host data to a new device tensor, waiting for the transfer.
+    /// `values.len()` must equal the element count of `dims`.
     pub fn upload(&self, dims: impl AsRef<[usize]>, values: &[f32]) -> Result<Tensor> {
         let shape = Shape::new(dims.as_ref())?;
         if shape.len() != values.len() {

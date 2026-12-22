@@ -73,55 +73,94 @@ pub(crate) const WORKFLOW_ORDER: u32 = 4;
 /// Output preprocessing in the model's output order.
 #[derive(Clone, Debug)]
 pub enum Target {
-    Regression { means: Vec<f64>, scales: Vec<f64> },
-    Classification { classes: Vec<String> },
+    /// Regression: decode each output with `value * scale + mean`.
+    Regression {
+        /// Per-output means recorded at save time.
+        means: Vec<f64>,
+        /// Per-output scales (positive).
+        scales: Vec<f64>,
+    },
+    /// Classification: output columns correspond to these classes, in order.
+    Classification {
+        /// Ordered class names, one per output column.
+        classes: Vec<String>,
+    },
 }
 
 /// Validation selection recorded in the continuation checkpoint.
 #[derive(Clone, Copy, Debug)]
 pub struct Best {
+    /// Best validation score (lower is better: MSE/RMSE or cross-entropy).
     pub score: f64,
+    /// Epoch that produced `score`.
     pub epoch: u64,
 }
 
 /// Complete host-side state for prediction or epoch-boundary continuation.
 #[derive(Debug)]
 pub struct Checkpoint {
+    /// Training state: model, dimensions, parameters, moments, update count.
     pub state: TrainingState,
+    /// Ordered feature names, matching `state.inputs`.
     pub features: Vec<String>,
+    /// Per-feature input means; normalization is `(value - mean) / scale`.
     pub input_means: Vec<f64>,
+    /// Per-feature input scales (positive).
     pub input_scales: Vec<f64>,
+    /// Target preprocessing.
     pub target: Target,
+    /// Run seed used for initialization and shuffling.
     pub seed: u64,
+    /// Next epoch to run (completed epochs plus one).
     pub next_epoch: u64,
+    /// Fingerprint of the dataset the run used.
     pub dataset_checksum: u64,
+    /// Identity of the split/mode/chunk/shuffle/patience configuration.
     pub split_id: u64,
+    /// Shuffle algorithm version (see module docs).
     pub shuffle_version: u32,
+    /// Learning rate used by the run.
     pub learning_rate: f32,
+    /// Best validation selection so far.
     pub best: Best,
 }
 
 /// Parameters and preprocessing without optimizer state.
 #[derive(Debug)]
 pub struct InferenceCheckpoint {
+    /// Model layout.
     pub model: TrainingModel,
+    /// Batch size the plan was compiled for.
     pub batch_size: usize,
+    /// Feature count `D`.
     pub inputs: usize,
+    /// Hidden unit (center) count `H`.
     pub hidden: usize,
+    /// Output count `O`.
     pub outputs: usize,
+    /// Packed parameters in the layout described in the module docs.
     pub parameters: Vec<f32>,
+    /// Ordered feature names, matching `inputs`.
     pub features: Vec<String>,
+    /// Per-feature input means.
     pub input_means: Vec<f64>,
+    /// Per-feature input scales (positive).
     pub input_scales: Vec<f64>,
+    /// Target preprocessing.
     pub target: Target,
 }
 
 #[derive(Debug)]
 pub enum CheckpointError {
+    /// Filesystem error reading or writing the file.
     Io(io::Error),
+    /// The file declares a checkpoint version this library does not read.
     UnsupportedVersion(u32),
+    /// The trailing CRC-32 does not match the file contents.
     ChecksumMismatch,
+    /// The file is truncated or a field is structurally invalid.
     InvalidFormat(&'static str),
+    /// The file decodes but the embedded training state fails validation.
     InvalidState(crate::Error),
 }
 

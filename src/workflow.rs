@@ -230,26 +230,42 @@ impl<'a> Session<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How dataset rows reach the GPU.
 pub enum Mode {
+    /// All three partitions are uploaded once and stay resident on the device.
     Resident,
+    /// Reuse one upload slot; each visit streams at most `chunk` rows,
+    /// optionally shuffled within chunks.
     Streaming { chunk: usize, shuffle: bool },
 }
 
 #[derive(Clone, Debug)]
+/// Training configuration for one fixed workflow run. Clone the config and
+/// keep it stable across a resume: seed, batch, model and order are checked
+/// against the checkpoint.
 pub struct Config {
+    /// Model layout to fit.
     pub model: TrainingModel,
+    /// Hidden unit (center) count `H`.
     pub hidden: usize,
     /// Scale applied to nearest-center Gaussian widths before enforcing the minimum.
     pub rbf_width_scale: f32,
     /// Use K-means++ followed by three refinement passes on at most 2,048 training rows.
     pub rbf_kmeans: bool,
+    /// Fixed batch size for training and evaluation.
     pub batch: usize,
+    /// Optimizer and hyperparameters.
     pub optimizer: Optimizer,
+    /// Learning rate; must be finite and positive.
     pub lr: f32,
+    /// Seed for initialization and shuffling; must match a resumed run.
     pub seed: u64,
     /// Total epoch budget, including epochs completed before a restart.
     pub epochs: u64,
+    /// Early-stop after this many epochs without a validation improvement;
+    /// `None` runs the full budget.
     pub patience: Option<u64>,
+    /// Data movement mode.
     pub mode: Mode,
     /// Limits in bytes for dataset buffers, separate from the fixed training plan.
     pub host_limit: usize,
@@ -277,14 +293,23 @@ impl Default for Config {
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Byte estimates for one run, computed before any allocation.
 pub struct Memory {
+    /// Host bytes for dataset buffers, staging and preprocessing.
     pub host: usize,
+    /// Device bytes for dataset buffers.
     pub device: usize,
+    /// Device bytes for packed parameters.
     pub parameters: usize,
+    /// Device bytes for the gradient workspace.
     pub gradients: usize,
+    /// Device bytes for AdamW moments (zero for SGD).
     pub optimizer: usize,
+    /// Device bytes for activations and other scratch.
     pub scratch: usize,
+    /// Bytes reserved by the staging ring.
     pub staging: usize,
+    /// Host bytes for preprocessing (RBF center sampling, shuffles).
     pub preprocessing: usize,
 }
 
@@ -292,23 +317,32 @@ pub struct Memory {
 pub struct Metrics {
     /// Root mean squared error or mean cross-entropy.
     pub loss: f64,
+    /// Fraction of correctly predicted classes; `None` for regression.
     pub accuracy: Option<f64>,
     /// Row-major counts indexed by true class, then predicted class.
     pub confusion: Vec<u64>,
+    /// Rows evaluated.
     pub rows: usize,
 }
 
 #[derive(Clone, Debug, Default)]
+/// One measured epoch: training activity, validation metrics and timings.
 pub struct Epoch {
+    /// Zero-based epoch index; zero is the initial evaluation.
     pub epoch: u64,
+    /// Training updates accepted during this epoch.
     pub updates: u32,
+    /// Validation metrics for this epoch.
     pub validation: Metrics,
     /// Host elapsed time for training submissions including completion waits.
     pub compute_seconds: f64,
     /// Vulkan timestamp interval, only collected by `measure` on supported queues.
     pub gpu_seconds: Option<f64>,
+    /// Device memory allocations during the measured pass.
     pub allocations: u64,
+    /// Compute pipelines created during the measured pass.
     pub pipeline_creations: u64,
+    /// Device-wide idle calls (zero in this library).
     pub idle_calls: u64,
     /// Host timeline wait calls during the measured pass, including transfers.
     pub host_waits: u64,
@@ -321,22 +355,33 @@ pub struct Epoch {
     /// Non-blocking completion polls during the measured pass.
     pub completion_polls: u64,
     /// Upload/download transfer submissions during the measured pass.
+    /// Compute submissions during the measured pass.
     pub transfer_submissions: u64,
+    /// Descriptor set writes during the measured pass.
     pub compute_submissions: u64,
+    /// Bytes pushed with `vkCmdPushConstants` during the measured pass.
     pub descriptor_writes: u64,
+    /// Bytes downloaded during the measured pass.
     pub push_constant_bytes: u64,
+    /// Host time spent recording and submitting work.
     pub download_bytes: u64,
     pub submission_seconds: f64,
     pub upload_seconds: f64,
     pub upload_bytes: u64,
+    /// Host time inside training updates (submission plus waits).
     pub train_seconds: f64,
 }
 
 #[derive(Debug)]
+/// Outcome of a finished workflow run.
 pub struct Report {
+    /// Epoch selected by validation (the best checkpoint).
     pub best_epoch: u64,
+    /// Last epoch executed, zero-based.
     pub last_epoch: u64,
+    /// Test metrics for the best checkpoint; `None` when not requested.
     pub test: Option<Metrics>,
+    /// Byte estimates for the run.
     pub memory: Memory,
 }
 

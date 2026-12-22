@@ -70,7 +70,9 @@ impl Accumulator {
 
 /// Dataset-independent, batched inference from an M3 or M4 checkpoint.
 pub struct Predictor {
+    /// Ordered feature names; input rows must list values in this order.
     pub features: Vec<String>,
+    /// Ordered class names for classification; empty for regression.
     pub classes: Vec<String>,
     means: Vec<f64>,
     scales: Vec<f64>,
@@ -84,6 +86,8 @@ pub struct Predictor {
 }
 
 impl Predictor {
+    /// Load an M3 or M4 checkpoint and compile its inference plan on `device`.
+    /// The original dataset is not needed.
     pub fn load(device: &Device, path: &Path) -> Result<Self> {
         let s = checkpoint::load_for_inference(path).map_err(data_error)?;
         let (classes, transform) = match s.target {

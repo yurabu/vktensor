@@ -399,6 +399,9 @@ fn create_pipeline(
     }
 }
 
+/// A compiled, fixed-shape compute plan over one input, an optional target and
+/// one output. Submissions on one plan are serialized: a new submission fails
+/// with [`crate::Error::Busy`] until the previous [`Submission`] completes.
 pub struct Plan {
     work: Work,
     input: Shape,
@@ -670,14 +673,19 @@ impl Plan {
         })
     }
 
+    /// The fixed input shape the plan accepts.
     pub fn input_shape(&self) -> Shape {
         self.input
     }
 
+    /// The fixed output shape the plan writes.
     pub fn output_shape(&self) -> Shape {
         self.output
     }
 
+    /// Record and submit one pass. `input` must match [`Self::input_shape`] and
+    /// `output` [`Self::output_shape`], both on the plan's device. The returned
+    /// submission owns the completion; the output is valid after [`Submission::wait`].
     pub fn submit(&self, input: &Tensor, output: &mut Tensor) -> Result<Submission> {
         let context = &self.work.resources.commands.context;
         input.on(context)?;
@@ -783,9 +791,12 @@ impl Drop for Flight {
     }
 }
 
+/// A handle to one pending or completed queue submission. Waiting is idempotent;
+/// dropping it does not cancel the work.
 pub struct Submission(pub(crate) Arc<Flight>);
 
 impl Submission {
+    /// Block the host until the submission has completed on the queue.
     pub fn wait(&self) -> Result<()> {
         self.0.wait()
     }

@@ -3,6 +3,8 @@ use crate::{
     plan::{Dispatch, Slot},
 };
 
+/// A dense linear layer `x @ weights^T + bias` over two device tensors.
+/// Weights are `[in, out]` and bias `[out]`, both on the same device.
 pub struct Linear {
     pub(crate) weights: Tensor,
     pub(crate) bias: Tensor,
@@ -11,6 +13,7 @@ pub struct Linear {
 }
 
 impl Linear {
+    /// Validate shapes and device match.
     pub fn new(weights: Tensor, bias: Tensor) -> Result<Self> {
         let (inner, cols) = weights.shape().matrix()?;
         if bias.shape().as_ref() != [cols] {
@@ -28,6 +31,8 @@ impl Linear {
     }
 }
 
+/// A Gaussian radial basis function layer with device-resident centers `[C, D]`
+/// and one effective width per center.
 pub struct GaussianRbf {
     pub(crate) centers: Tensor,
     pub(crate) beta: Tensor,
@@ -55,6 +60,8 @@ fn inverse_scales(count: usize, widths: &[f32]) -> Result<Vec<f32>> {
 }
 
 impl GaussianRbf {
+    /// Validate centers and widths; widths are effective sigmas (positive,
+    /// finite), one per center.
     pub fn new(centers: Tensor, widths: &[f32]) -> Result<Self> {
         let (cols, inner) = centers.shape().matrix()?;
         centers.input_ready()?;
@@ -70,11 +77,14 @@ impl GaussianRbf {
     }
 }
 
+/// A one-hidden-layer MLP: `head(relu(x @ hidden^T + b_hidden) + b_head)`.
 pub struct Mlp {
     hidden: Linear,
     head: Linear,
 }
 
+/// A radial basis function network: `head(g(x) + b_head)` where `g` is the
+/// Gaussian layer.
 pub struct RbfNet {
     gaussian: GaussianRbf,
     head: Linear,
@@ -88,6 +98,8 @@ fn validate_head(params: &Tensor, features: usize, head: &Linear) -> Result<()> 
 }
 
 impl Mlp {
+    /// Validate that the head input matches the hidden output and both layers
+    /// share one device.
     pub fn new(hidden: Linear, output: Linear) -> Result<Self> {
         validate_head(&hidden.weights, hidden.cols, &output)?;
         Ok(Self {
@@ -96,6 +108,7 @@ impl Mlp {
         })
     }
 
+    /// Compile the network into a fixed-batch inference plan on `device`.
     pub fn compile(&self, device: &Device, batch_size: usize) -> Result<Plan> {
         self.hidden.weights.on(&device.0)?;
         let rows = batch_size;
@@ -117,6 +130,8 @@ impl Mlp {
 }
 
 impl RbfNet {
+    /// Validate that the head input matches the center count and both layers
+    /// share one device.
     pub fn new(gaussian: GaussianRbf, output: Linear) -> Result<Self> {
         validate_head(&gaussian.centers, gaussian.cols, &output)?;
         Ok(Self {
@@ -125,6 +140,7 @@ impl RbfNet {
         })
     }
 
+    /// Compile the network into a fixed-batch inference plan on `device`.
     pub fn compile(&self, device: &Device, batch_size: usize) -> Result<Plan> {
         self.gaussian.centers.on(&device.0)?;
         let rows = batch_size;

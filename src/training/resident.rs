@@ -18,12 +18,16 @@ pub struct ResidentTraining<'data> {
 /// Cumulative progress. A rejection freezes training at the last accepted step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResidentState {
+    /// Updates accepted so far, including any completed before `bind`.
     pub accepted_steps: u32,
+    /// First step whose loss, gradient or update was non-finite; `None` while finite.
     pub first_rejected_step: Option<u32>,
 }
 
 impl<'data> ResidentTraining<'data> {
+    /// Updates per recorded block; a window is whole blocks plus one optional tail.
     pub const BLOCK_SIZE: u32 = 32;
+    /// Maximum updates in one submitted window.
     pub const MAX_WINDOW: u32 = 10_000;
     const MAX_BLOCKS: usize = Self::MAX_WINDOW.div_ceil(Self::BLOCK_SIZE) as usize;
 

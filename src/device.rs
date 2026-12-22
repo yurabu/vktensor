@@ -21,26 +21,39 @@ pub struct DeviceOptions {
     pub validation: bool,
 }
 
+/// Metadata for the selected device and driver.
 #[derive(Debug)]
 pub struct DeviceInfo {
+    /// Device name as reported by the driver.
     pub name: String,
+    /// Vulkan physical device type.
     pub device_type: vk::PhysicalDeviceType,
+    /// Driver name as reported by the driver.
     pub driver_name: String,
+    /// Driver version info as reported by the driver.
     pub driver_info: String,
+    /// Vulkan API version supported by the device.
     pub api_version: u32,
+    /// Device features enabled by this library.
     pub enabled_features: &'static [&'static str],
+    /// Whether synchronization validation was enabled (requires `validation`).
     pub synchronization_validation: bool,
 }
 
+/// Cumulative usage counters for one device, since creation.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     /// Compute batches submitted to the queue (one per recorded block for replay).
     pub compute_submissions: u64,
     /// Transfer submissions (upload/download copies), reported separately from compute.
     pub transfer_submissions: u64,
+    /// Vulkan device memory allocations issued.
     pub device_memory_allocations: u64,
+    /// Compute pipelines created.
     pub pipeline_creations: u64,
+    /// Bytes copied host-to-device through staging.
     pub uploaded_tensor_bytes: u64,
+    /// Bytes copied device-to-host through staging.
     pub downloaded_tensor_bytes: u64,
     /// Host wait calls on the shared queue timeline, including transfer waits.
     pub host_waits: u64,
@@ -54,7 +67,9 @@ pub struct Counters {
     pub descriptor_writes: u64,
     /// Bytes passed to `vkCmdPushConstants`, separate from tensor transfers.
     pub push_constant_bytes: u64,
+    /// Host waits recorded between kernels (always zero in this library).
     pub host_waits_between_kernels: u64,
+    /// Device-wide idle calls (always zero in this library).
     pub device_idle_calls: u64,
 }
 
@@ -82,6 +97,8 @@ struct Allocations {
 }
 
 #[derive(Clone)]
+/// A handle to one Vulkan compute device and its shared timeline. Cloneable; all
+/// clones submit on and wait on the same queue.
 pub struct Device(pub(crate) Arc<Context>);
 
 struct Instance {
@@ -149,6 +166,8 @@ impl Drop for Context {
 }
 
 impl Device {
+    /// Select an eligible device and create the Vulkan instance and device.
+    /// Prefers a discrete GPU over an integrated one; see [`DeviceOptions`].
     pub fn new(options: DeviceOptions) -> Result<Self> {
         let entry = unsafe { Entry::load() }.map_err(|e| Error::Loader(e.to_string()))?;
         let version = unsafe { entry.try_enumerate_instance_version() }
@@ -358,14 +377,17 @@ impl Device {
         Ok(Self(Arc::new(context)))
     }
 
+    /// Metadata for the selected device and driver.
     pub fn info(&self) -> &DeviceInfo {
         &self.0.info
     }
 
+    /// Vulkan validation errors observed since creation (zero unless `validation`).
     pub fn validation_errors(&self) -> u64 {
         self.0.instance.validation_errors.load(Relaxed)
     }
 
+    /// A snapshot of the cumulative usage counters.
     pub fn counters(&self) -> Counters {
         let m = &self.0.metrics;
         Counters {

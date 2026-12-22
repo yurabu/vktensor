@@ -13,9 +13,13 @@ pub use resident::{ResidentState, ResidentTraining};
 pub const WIDTH_FLOOR: f32 = 1e-4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The model a training plan fits.
 pub enum TrainingModel {
+    /// One-hidden-layer MLP with ReLU.
     Mlp,
+    /// Gaussian RBF with frozen centers and widths; only the head trains.
     FixedRbf,
+    /// Gaussian RBF with trainable centers and widths plus the head.
     TrainableRbf,
 }
 
@@ -28,15 +32,24 @@ pub enum Loss {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// The update rule. SGD has no persistent state; AdamW keeps two moments per
+/// trainable parameter on the GPU.
 pub enum Optimizer {
+    /// Stochastic gradient descent with a fixed learning rate.
     Sgd,
+    /// Adam with decoupled weight decay (see [`AdamW`]).
     AdamW(AdamW),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// AdamW hyperparameters. `decay` applies only to linear weight matrices, not
+/// to biases, centers or widths.
 pub struct AdamW {
+    /// First-moment exponential decay rate.
     pub beta1: f32,
+    /// Second-moment exponential decay rate.
     pub beta2: f32,
+    /// Numerical stabilizer added to the second-moment denominator.
     pub epsilon: f32,
     /// Decoupled decay for linear weight matrices only.
     pub decay: f32,
@@ -76,13 +89,24 @@ impl Device {
         })
     }
 }
+/// Complete host-side training state: configuration, packed parameters,
+/// optimizer moments and the accepted update count. Produced by
+/// [`TrainingPlan::state`] and consumed by [`TrainingPlan::from_state`] and
+/// checkpoints.
 
+    /// Model layout.
 #[derive(Clone, Debug, PartialEq)]
+    /// Fixed batch size the plan was compiled for.
 pub struct TrainingState {
+    /// Feature count `D`.
     pub model: TrainingModel,
+    /// Hidden unit (center) count `H`.
     pub batch_size: usize,
+    /// Output count `O`.
     pub inputs: usize,
+    /// Loss function.
     pub hidden: usize,
+    /// Optimizer and its hyperparameters.
     pub outputs: usize,
     pub loss: Loss,
     pub optimizer: Optimizer,
@@ -91,10 +115,13 @@ pub struct TrainingState {
     pub first_moments: Vec<f32>,
     /// In packed trainable-parameter order; empty for SGD.
     pub second_moments: Vec<f32>,
+    /// Number of accepted updates; a rejected update does not advance it.
     pub updates: u32,
 }
 
 impl TrainingState {
+    /// Check parameter counts, moment layout and finiteness. Returns
+    /// [`crate::Error::InvalidTraining`] on any mismatch.
     pub fn validate(&self) -> Result<()> {
         let (count, trainable) = validate_model(
             self.model,
@@ -369,11 +396,17 @@ fn validate_model(
 /// Row `i` is `(start + i * stride) % dataset_rows`.
 #[derive(Clone, Copy, Debug)]
 pub struct Batch {
+    /// First row of the resident dataset to visit.
     pub start: usize,
+    /// Row advance between visits; 1 visits consecutive rows.
     pub stride: usize,
+    /// Rows to use; rows past the dataset end wrap around.
     pub valid: usize,
 }
 
+/// A compiled, fixed-batch training and prediction plan. Parameters,
+/// gradients and optimizer moments live in one device arena; `step` submits
+/// one update and `predict` evaluates without updating.
 pub struct TrainingPlan {
     work: Work,
     arena: Tensor,
