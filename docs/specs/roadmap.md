@@ -15,7 +15,21 @@ Intel Arc Pro B50 reference GPU together with the KERN-06d verification (M6). On
 test fixture every training op costs 4-8 microseconds per update and no op dominates, so
 the per-op map does not change the ordering: tiled GEMM / the general compute
 abstraction (C1) stays after the public-surface and release work (M8), and M7 overlap
-(07b/07c/07d) remains unmeasured because those items are not implemented.
+(07b/07c/07d) remains unmeasured because those items are not implemented. The second
+pass below revises part of this conclusion.
+
+**Re-score note (code and feature review, second pass):** a review of the implemented
+surface (`src/`, `shaders/`, the M5-M8 specs) and of the Khronos feature structs changed
+the plan in four ways, each recorded where it lands. (1) The resident-execution path
+covers one of the twelve model/loss/optimizer combinations and is not reachable from the
+workflow, so closing it is a new step ahead of C1 (Step 2). (2) The OBS-06 map that
+justifies C1 was captured on a small fixture, so C1 is now gated on a production-shape
+re-measurement rather than on the fixture map alone. (3) The precision items are
+feature-gated rather than extension-gated, but 16-bit storage is optional until Vulkan
+1.4 and BF16 is not core in 1.2, 1.3 or 1.4 - it is still `VK_KHR_shader_bfloat16`
+(axis C). (4) The repository has no CI, no license file and no changelog, which is now
+a named item rather than an assumption (axis G). The ordering of the application
+verticals is unchanged.
 
 ## Starting point
 
@@ -42,7 +56,7 @@ summary is the base the steps are defined against.
   [M5](m5-gpu-resident-execution.md) measured ~1,540 vs ~1,304 updates/s (M4) for batch
   32, width 128, 1,000-update windows on an Intel Arc Pro B50 (driver 101.9175).
 
-The current hard constraints that shape the ordering (H1-H9; renumbered so they do not
+The current hard constraints that shape the ordering (H1-H12; renumbered so they do not
 collide with the step IDs in the [step menu](#step-menu-candidate-extensions)):
 
 | # | Constraint | Source of constraint |
@@ -56,13 +70,18 @@ collide with the step IDs in the [step menu](#step-menu-candidate-extensions)):
 | H7 | No convolution, pooling, attention, recurrence, or embedding | `Kernel` set |
 | H8 | Synchronous workflow (per-update wait); M7 07b deferred, 07c/07d pending | [M7 07b/c/d](m7-async-overlap.md) |
 | H9 | `maxStorageBufferRange` bounds the parameter/activation arena | `Buffer::requirements` |
+| H10 | At most four storage-buffer bindings per dispatch, and the training dispatch uses all four | [`Dispatch::slots`](../../src/plan.rs), `Device::new` limit check |
+| H11 | Resident execution covers 1 of the 12 model/loss/optimizer combinations and is not reachable from the workflow | [`ResidentTraining::bind`](../../src/training/resident.rs), [`workflow::Config`](../../src/workflow.rs) |
+| H12 | Only `timelineSemaphore` and `synchronization2` are enabled; optional 1.2/1.3 features are probed, not enabled | `Device::new`, `DeviceInfo::enabled_features` |
 
 ## Ordered development steps
 
 Respecting the project's stated philosophy - optimize the execution of what exists
 before adding model breadth ("deeper networks are a possible future workload, not a
-prerequisite for execution optimization") - and the fact that the tiled GEMM gates most
-matrix-heavy work:
+prerequisite for execution optimization") - and the two measured facts that order the
+work: the resident-execution path that removes the per-update host wait is implemented
+but not reachable from the workflow (H11), and the tiled GEMM gates most matrix-heavy
+work once it is worth building:
 
 ### Step 1 - Close the M6/M7 evidence and land M8 (v1.0)
 
@@ -74,8 +93,44 @@ matrix-heavy work:
   not required for M8 (they matter for large streamed training).
 - [M8](m8-real-world-demo.md): STAB-08a/b, DEMO-08, API-08 and RELEASE-08, the v1.0
   release. It is independent of the extension steps below.
+- Record two written decisions **before** STAB-08a freezes the surface, because both
+  change what the frozen API claims: (a) the M5 closeout scope - either the resident path
+  is extended beyond MLP/MSE/SGD (STATE-05) or its narrow scope is declared the v1.0
+  limit; (b) whether the resident path is reachable from the workflow (FLOW-05) in v1.0
+  or deferred. M6's entry gate already demands the first decision.
+- Fold the release hygiene M8 does not yet name into RELEASE-08: a `LICENSE` file, a
+  `CHANGELOG.md`, and a CI lane. The CPU gate is already green (14 host tests pass, the
+  13 GPU tests are `#[ignore]`d), and `DeviceOptions::allow_software` makes a
+  software-Vulkan CI lane possible without dedicated hardware.
 
-### Step 2 - C1: tiled GEMM with fused bias/activation (foundational)
+### Step 2 - Close the resident-execution gap and re-measure at production shapes
+
+- **Why ahead of C1:** the resident scheduler is the only mechanism that removes the
+  per-update host wait (H8), and it is the cheapest large win available - the training
+  kernel already takes the model, loss, optimizer and stage layout as constants, so
+  parity is binding and arena-layout work rather than new kernels. It also unblocks M7
+  SYNC-07c, which the M7 spec scopes against FLOW-05.
+- **STATE-05 parity** (or the written decision from Step 1 that keeps the narrow scope):
+  extend `ResidentTraining::bind` beyond MLP/MSE/SGD, or document that scope as the v1.0
+  boundary. Today the default `Config` (MLP + AdamW) is rejected, so the fastest path is
+  unreachable for the default configuration.
+- **METRIC-05:** a compact device-side metric summary so a window of updates does not
+  download per-step losses.
+- **FLOW-05:** reach the resident path from `Config::fit` behind an explicit option, so
+  the workflow can submit a whole window with one `vkQueueSubmit2` and one host wait.
+  Resolve the naming collision in the docs while doing it: the workflow's `Mode::Resident`
+  means *dataset* residency, not M5 replay.
+- **Re-measure OBS-06 at production shapes** (HIGGS/MNIST dimensions, batch 1,024+)
+  before committing to C1 or C3. The existing map is a 512-row, 32-hidden, 2-output
+  fixture on which every op costs 4-8 microseconds and none dominates, which cannot rank
+  the options. This measurement is the gate for Step 3.
+- **Cheap training-quality items** that improve the existing v1.0 story without new
+  breadth (axis F): a device-side learning-rate schedule (the resident path binds one
+  constant LR for the whole window), gradient clipping, and SGD momentum.
+- Accept on a matched before/after throughput and latency measurement on the reference
+  GPU, with unchanged M2/M3 tolerances and unchanged M1 RUN-01 hot-path counters.
+
+### Step 3 - C1: tiled GEMM with fused bias/activation (foundational)
 
 - Shared-memory (local-memory) tiled GEMM in the `Linear` kernel and the training
   forward, with bias + activation fused in the epilogue (**A3**). The current kernels
@@ -84,29 +139,41 @@ matrix-heavy work:
   the tiled GEMM is the single change that improves every matrix-heavy workload, and it
   is the prerequisite the [architecture](../architecture.md#compilation-and-execution)
   has already named.
-- Accept only on a matched before/after per-op time from OBS-06 with unchanged M2/M3
-  tolerances.
-- Then **C2**: work-group sizing tuned per op from measurements; then **C3**: FP16/BF16
-  storage with FP32 accumulate (`shaderFloat16`), re-checking every op against the FP64
-  reference (the cancellation-sensitive ops-1/forward and the Gaussian distance are the
-  risk points).
+- **Prerequisite for the verticals below:** a `Dispatch` carries at most four
+  storage-buffer bindings (H10) and one arena per plan is bounded by
+  `maxStorageBufferRange` (H9). Lifting either needs `descriptorIndexing` or
+  `bufferDeviceAddress`, both core Vulkan 1.2 and therefore feature-gated rather than
+  extension-gated (H12). Decide which before A1/A4, not during.
+- Accept only on a matched before/after per-op time from a **production-shape** OBS-06
+  map (Step 2) with unchanged M2/M3 tolerances. If that map shows launch overhead or
+  transfer rather than the GEMM dominating, do the fusion and batching work (A3, M7
+  07c) first and re-score this step.
+- Then **C2** only where the production-shape map shows a specific op dominating: with
+  every op at 4-8 microseconds on the measured fixture, per-op work-group tuning cannot
+  reorder the plan, so C2 is a targeted fix rather than a step. Then **C3**: FP16
+  storage with FP32 accumulate, probe-gated (see axis C), re-checking every op against
+  the FP64 reference (the cancellation-sensitive op-1/forward and the Gaussian distance
+  are the risk points).
 
-### Step 3 - Pick one application vertical
+### Step 4 - Pick one application vertical
 
 - **A1: deeper MLP / autoencoder.** Cheapest new model shape: stacked `Linear`+`ReLU`
   blocks need a small fixed pool of per-layer activation buffers (multi-scratch, not
   general storage), which removes H2 without a graph compiler, and no GEMM. A decoder is
   a mirrored MLP, so autoencoders are the same step. Proves the multi-scratch plan
-  before the larger CNN work.
+  before the larger CNN work. It needs the H10/H9 binding and arena bound lifted first
+  (Step 3), because a stacked model with per-layer activations exceeds four storage-buffer
+  bindings per dispatch.
 - **B1 + A4 + A5 + E2: a small CNN on an image dataset.** Highest breadth (image +
   video): rank-4 shapes, a direct small-kernel convolution (3x3, 3x3x3, bandwidth-
   friendly, avoiding the `im2col` intermediate and keeping the `[B,M,D]`-avoidance
   discipline already applied to the RBF), pooling/normalization, and host decode to a
-  device tensor. Reuses the streaming bounded-buffer model.
+  device tensor. Reuses the streaming bounded-buffer model. A conv dispatch needs input,
+  weights, bias, output and an accumulator, so it also depends on the H10 lift.
 - Whichever is picked, it is accepted against the M2/M3 FP64 references at the
   documented tolerance, and it validates the extension machinery for the steps below.
 
-### Step 4 - Grow into the vertical
+### Step 5 - Grow into the vertical
 
 - **E3: video frame pipeline** (decode on the host, a frame is a bounded chunk, the
   staging ring bounds in-flight frames, timeline-defined ordering) once the CNN exists.
@@ -130,6 +197,14 @@ matrix-heavy work:
 - **D3** typed graph compiler: only when a model needs composition/branching the fixed
   dispatch list cannot express.
 - **D1** (M7 07c/07d): only for large streamed training.
+- **C5** INT8/quantized inference: cross-vendor standard and core in Vulkan 1.3, but it
+  changes numerics and needs a calibration story plus a tolerance re-check; only with a
+  concrete bandwidth-bound workload.
+- **BF16** storage: `VK_KHR_shader_bfloat16` (registered extension 142, ratified
+  2024-04-09), which adds `VkPhysicalDeviceShaderBfloat16FeaturesKHR` with
+  `shaderBFloat16Type`, `shaderBFloat16DotProduct` and `shaderBFloat16CooperativeMatrix`.
+  It is not promoted into Vulkan 1.4 core, so it stays an extension to request by name on
+  top of `SPV_KHR_bfloat16`. FP16 (C3) comes first: it needs no new extension.
 
 ## Step menu (candidate extensions)
 
@@ -189,13 +264,38 @@ Notes.
 |---|---|---|---|---|
 | C1 | Shared-memory (local-memory) **tiled GEMM** with fused bias/activation | Yes | Medium / High (foundational) | OBS-06 per-op map |
 | C2 | Work-group sizing tuned per op from measurements | Yes | Low / Medium | OBS-06 ([M6 KERN-06a](m6-kernel-optimization.md#kern-06a-work-group-configuration)) |
-| C3 | FP16/BF16 storage with FP32 accumulate (`shaderFloat16`) | Yes | Medium / Medium | C1; per-op tolerance re-check |
+| C3 | FP16 storage with FP32 accumulate (`shaderFloat16` + `storageBuffer16BitAccess`) | Yes, feature-gated | Medium / Medium | C1; per-op tolerance re-check; device probe with FP32 fallback |
 | C4 | Tensor cores via `VK_NV_cooperative_matrix` | No (vendor-specific) | - / - | Out of scope (see [non-goals](#non-goals)) |
+| C5 | INT8 weights/activations (`shaderInt8`, `storageBuffer8BitAccess`, `shaderIntegerDotProduct`) | Yes, feature-gated | Medium / Medium | C1; calibration and tolerance story |
 
 Notes.
-- **C3** halves activation/weight traffic. It requires enabling the `shaderFloat16`
-  device feature and re-checking every op against the FP64 reference at the documented
-  tolerance. It is a follow-on to C1, not a substitute.
+- **Feature availability (verified against the Khronos registry).** `shaderFloat16`,
+  `shaderInt8`, `descriptorIndexing`, `storageBuffer8BitAccess`,
+  `uniformAndStorageBuffer8BitAccess` and `bufferDeviceAddress` are members of
+  `VkPhysicalDeviceVulkan12Features` (core Vulkan 1.2); `shaderIntegerDotProduct`,
+  `subgroupSizeControl` and `computeFullSubgroups` are members of
+  `VkPhysicalDeviceVulkan13Features` (core Vulkan 1.3). The crate already requires
+  Vulkan 1.3, so C3, C5 and the descriptor-indexing / buffer-address options are
+  **feature gating plus device-selection checks, not new extensions**. Two caveats that
+  change the plan: 16-bit *storage-buffer members* need `storageBuffer16BitAccess` from
+  `VkPhysicalDevice16BitStorageFeatures` (VK_KHR_16bit_storage, promoted to Vulkan 1.1),
+  which is **optional** on Vulkan 1.1-1.3 and required only from Vulkan 1.4 - so C3 must
+  probe it and degrade to FP32 rather than assume it; and BF16 is a member of **neither**
+  the 1.2 nor the 1.3 feature struct, nor of `VkPhysicalDeviceVulkan14Features`, so it
+  stays an extension: `VK_KHR_shader_bfloat16` (registered extension 142, ratified
+  2024-04-09), which adds `VkPhysicalDeviceShaderBfloat16FeaturesKHR` with
+  `shaderBFloat16Type`, `shaderBFloat16DotProduct` and `shaderBFloat16CooperativeMatrix`
+  on top of `SPV_KHR_bfloat16`. Subgroup operations are core from Vulkan 1.1
+  (`VkPhysicalDeviceSubgroupProperties`,
+  `VkPhysicalDeviceVulkan11Properties::subgroupSupportedOperations`); probe
+  `supportedOperations` and never assume a width or an operation set, consistent with the
+  architecture's existing rule.
+- **C3** halves activation/weight traffic. It requires enabling `shaderFloat16` **and**
+  `storageBuffer16BitAccess` where available, and re-checking every op against the FP64
+  reference at the documented tolerance. It is a follow-on to C1, not a substitute.
+- **C5** cuts weight traffic further and is cross-vendor standard, but it changes
+  numerics: it needs a calibration story, a tolerance re-check and a documented FP32
+  fallback. Deferred until a concrete bandwidth-bound workload justifies it.
 - **C4** is deliberately out of scope: NVIDIA-specific, experimental, and conflicts
   with the cross-vendor target; the tiled GEMM reaches a large fraction of the benefit
   on any vendor.
@@ -239,27 +339,100 @@ Notes.
 - **E1** removes the host preprocessing pass (H6) once image tensors exist; until then
   host preprocessing is fine and cheaper to verify.
 
+### Axis F - Training quality and algorithmic completeness
+
+Work on the models and training paths that already exist. It improves the v1.0 tabular
+story rather than adding breadth, which is why most of it sits in Step 2 rather than in a
+later step.
+
+| ID | Extension | Feasible? | Effort / payoff | Depends on |
+|---|---|---|---|---|
+| F1 | Resident-path parity: the remaining 11 model/loss/optimizer combinations | Yes | Medium / Medium | [M5 STATE-05](m5-gpu-resident-execution.md); H10/H11 |
+| F2 | Resident path reachable from the workflow behind an explicit option | Yes | Low / Medium | F1; [M5 FLOW-05](m5-gpu-resident-execution.md) |
+| F3 | Compact device-side metric summary (no per-step download) | Yes | Low / Medium | [M5 METRIC-05](m5-gpu-resident-execution.md); M6 reduction pattern |
+| F4 | Device-side learning-rate schedule (step/epoch/plateau) | Yes | Low / Medium | - |
+| F5 | Gradient clipping (global norm or per-parameter) | Yes | Low / Low-Medium | - |
+| F6 | SGD momentum / Nesterov; weight-decay decoupling checks | Yes | Low / Low-Medium | - |
+| F7 | More losses and metrics (Huber, MAE; accuracy/F1 on device) | Yes | Low-Medium / Medium | F3 |
+| F8 | Device-side RNG, dropout, label smoothing | Yes | Medium / Low-Medium | a deterministic device RNG consistent with the host `seed` |
+
+Notes.
+- **F1/F2 are the highest payoff-per-effort items in this document.** They close a
+  functional gap in the current release story rather than adding a feature: the default
+  `Config` is MLP + AdamW + `Mode::Resident`, and `ResidentTraining::bind` rejects
+  AdamW, so "GPU-resident execution" is today a low-level API capability and not a
+  workflow capability. Until F1/F2 land, the honest v1.0 claim is the streamed or
+  per-update-resident path, not the M5 replay scheduler.
+- **F4-F6** are kernel-constant and arena-layout changes: the training kernel already
+  reads the stage layout and hyperparameters as constants, and the resident control
+  record already carries the learning rate as bits in a dynamic slot. They need a
+  matched before/after on the M2/M3 FP64 references, not new correctness arguments.
+- **F8** is a verification question before it is a performance one: a device-side RNG
+  must reproduce the host `seed` contract and the checkpoint resume semantics, so it is
+  only worth it once a workload needs it.
+
+### Axis G - Verification, CI and release engineering
+
+Not a capability axis, but the cheapest risk reduction available and a prerequisite for
+honest cross-vendor claims. Verified gaps: no `LICENSE`, no `CHANGELOG.md`, no CI
+configuration, `.gitignore` covers only `/target/`, and `Cargo.toml` carries no
+`description`, `license`, `repository`, `keywords` or `categories`.
+
+| ID | Extension | Feasible? | Effort / payoff | Depends on |
+|---|---|---|---|---|
+| G1 | CI lane: fmt, strict Clippy, CPU tests, software-Vulkan GPU tests | Yes | Low / Medium | `DeviceOptions::allow_software` |
+| G2 | `LICENSE`, `CHANGELOG.md`, crate metadata, `.gitignore` coverage for generated reports | Yes | Low / Low | - |
+| G3 | Property tests for the checkpoint and dataset parsers (round-trip, truncation, bad CRC) | Yes | Low / Medium | - |
+| G4 | A shared host reference oracle used by tests and benches instead of per-test copies | Yes | Medium / Medium | - |
+| G5 | Benchmark regression tracking: per-op and end-to-end, published per run | Yes | Medium / Medium | OBS-06 |
+| G6 | Cross-vendor smoke suite (STAB-08c) made runnable, not only documented | Yes | Medium / Medium | G1; hardware |
+
+Notes.
+- **G1** is the only way to catch GPU regressions without dedicated runners: the crate
+  already admits software Vulkan through `allow_software`, so a CI lane can run the
+  correctness suites (slow but real) while hardware runs carry the performance gates.
+  Keep software runs out of the performance gates, per VK-01 ("software Vulkan is opt-in
+  for debugging, never a silent fallback").
+- **G4** matters because correctness is currently re-derived per test; one oracle module
+  would make the M2/M3/M5 tolerances comparable and the FP64 references auditable.
+- **G5** turns the one-off OBS-06 map into a regression signal, which is what the step
+  acceptance policy below already requires but nothing currently enforces.
+
 ## What gates what
 
 ```text
-OBS-06 per-op map (M6)
-    \
-     C1 tiled GEMM  ---->  C3 FP16 storage
-          |
-          +--> A1 deeper MLP (cheap, via multi-scratch, no GEMM needed)
-          |
-          +--> B1 rank-4 shapes --> A4 conv / A5 pool+norm --> E2/E3 image+video
-          |
-          +--> A7 attention (only with a concrete workload)
+M5 STATE-05 / METRIC-05 / FLOW-05 (Step 2, axis F)
+    |
+    +--> M7 SYNC-07c (queued training at decision boundaries)
+    +--> honest resident-throughput claims for the v1.0 story
+
+OBS-06 re-measured at production shapes (Step 2)
+    |
+    +--> C1 tiled GEMM (+ A3 fused epilogue, A2 extra activations)
+    |       |
+    |       +--> C3 FP16 storage (probe-gated) --> C5 INT8 (deferred)
+    |
+    +--> fusion / batching first, if launch overhead dominates instead
+
+H10 four-bindings-per-dispatch cap + H9 arena bound
+    |
+     +--> descriptorIndexing or bufferDeviceAddress (core Vulkan 1.2, feature-gated)
+    |       |
+    |       +--> A1 multi-scratch deeper MLP, A4 conv (in+weights+bias+out+acc)
+
+B1 rank-4 shapes --> A4 conv / A5 pool+norm --> E2/E3 image+video
 
 M7 07c/07d (D1) is independent and matters for large streamed training.
+G1-G6 (CI, license, property tests, oracle, benchmarks) run alongside every step.
 ```
 
-The single most important ordering fact: **C1 (tiled GEMM) is the prerequisite for
-almost every matrix-heavy application.** A1 (deeper MLP) and the RBF head benefit from
-it; A4 (conv) and A7 (attention) depend on it; B1 (rank-4) is the representation
-prerequisite for conv/pool/image/video. Everything else is either cheap and independent
-(A1, A6, A2) or out of scope (C4, D5, B3).
+The two most important ordering facts: **the resident-execution gap (H11) is the cheapest
+large win and gates M7 SYNC-07c**, and **C1 (tiled GEMM) is the prerequisite for almost
+every matrix-heavy application.** A1 (deeper MLP) and the RBF head benefit from C1; A4
+(conv) and A7 (attention) depend on it; B1 (rank-4) is the representation prerequisite
+for conv/pool/image/video; and both A1 and A4 additionally need the H10/H9 binding and
+arena bound lifted. Everything else is either cheap and independent (A1, A6, A2, F3-F6)
+or out of scope (C4, D5, B3).
 
 ## Application fit
 
@@ -287,6 +460,10 @@ out of scope).
   [M4](m4-scalable-training.md)). MLP and RBF with MSE/CE and SGD/AdamW, resident or
   streamed, with checkpoints and a `Predictor`. No extension needed; this is the v1.0
   story.
+  One caveat from the code review: the M5 resident replay path covers only MLP/MSE/SGD
+  and is not reachable from the workflow (H11), so the *throughput* claim for this row is
+  bounded until Step 2 (F1/F2) lands or the limit is documented as a v1.0 boundary. The
+  correctness and usability claims are unaffected.
 - **Deep MLP / autoencoder - Near.** A1 (multi-scratch), benefits from C1. The M2
   "real image reconstruction" fixture is an autoencoder over flattened pixels; a
   decoder is a mirrored MLP.
@@ -351,6 +528,18 @@ transfer costs. Report unavailable hardware or an unmeasured result as **unverif
 never as passed. This plan makes no performance claims; the C1/C3/A4 expectations are
 hypotheses to be confirmed by OBS-06 and the reference-GPU measurements.
 
+Two rules added by the code and feature review:
+
+- A performance step is accepted only against a **production-shape** measurement. The
+  OBS-06 fixture (512 rows, batch 256, 32 hidden, 2 outputs) is too small to rank
+  options: every op lands at 4-8 microseconds and none dominates, so it cannot justify
+  C1 over C3 or fusion. Re-measure at HIGGS/MNIST dimensions and batch 1,024+ first.
+- A new device capability is accepted only with a **probe and a documented fallback**,
+  never assumed present. This extends the architecture's existing "never assume subgroup
+  width 32" rule to every optional Vulkan 1.2/1.3 feature the crate does not enable
+  today (H12), and it is what makes C3 viable on devices where `storageBuffer16BitAccess`
+  is absent.
+
 ## References
 
 - [Architecture](../architecture.md) - normative design and the proposed graph/precision
@@ -361,3 +550,12 @@ hypotheses to be confirmed by OBS-06 and the reference-GPU measurements.
 - [M6](m6-kernel-optimization.md) - per-stage instrumentation (OBS-06) and kernel work items.
 - [M7](m7-async-overlap.md) - transfer overlap (07a done; 07b deferred; 07c/07d pending).
 - [M8](m8-real-world-demo.md) - v1.0 and end-to-end demonstration (next milestone).
+- Khronos registry and Vulkan reference pages, used for the feature-availability facts in
+  axis C and the Step 3 binding/arena note:
+  [`VkPhysicalDeviceVulkan12Features`](https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceVulkan12Features.html),
+  [`VkPhysicalDeviceVulkan13Features`](https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceVulkan13Features.html),
+  [`VkPhysicalDevice16BitStorageFeatures`](https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDevice16BitStorageFeatures.html),
+  [`VkPhysicalDeviceSubgroupProperties`](https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceSubgroupProperties.html),
+  [`VK_KHR_shader_bfloat16`](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_shader_bfloat16.html),
+  [`VkPhysicalDeviceShaderBfloat16FeaturesKHR`](https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceShaderBfloat16FeaturesKHR.html),
+  [`VkPhysicalDeviceVulkan14Features`](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceVulkan14Features.html).

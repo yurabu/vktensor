@@ -262,10 +262,11 @@ claim cross-vendor validation until measured on each target vendor.
 
 ## References
 
-- [Next development steps](specs/roadmap.md): the ordered post-v1.0 plan (tiled GEMM,
-  deeper MLP/autoencoder or a small CNN vertical, then video and 3D), the extension
-  menu (layer/model ops, tensor representation, precision/kernels, scheduling, data
-  I/O), application fit (tabular, image, video, 3D, real-time, scientific RBF) and the
+- [Next development steps](specs/roadmap.md): the ordered post-v1.0 plan (close the
+  resident-execution gap, tiled GEMM, deeper MLP/autoencoder or a small CNN vertical,
+  then video and 3D), the extension menu (layer/model ops, tensor representation,
+  precision/kernels, scheduling, data I/O, training quality, verification/CI),
+  application fit (tabular, image, video, 3D, real-time, scientific RBF) and the
   explicit non-goals.
 - [ash API](https://docs.rs/ash/latest/ash/)
 - [Vulkan memory allocation guide](https://docs.vulkan.org/guide/latest/memory_allocation.html)

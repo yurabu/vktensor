@@ -34,11 +34,17 @@ workflow, preserving M4 streaming and M5 resident semantics.
 public API, provides an end-to-end dataset example, and publishes a v1.0 release with
 full evidence.
 
-The [next development steps](roadmap.md) order the post-M8 work: the C1 tiled GEMM
-first, then the first application vertical (deeper MLP/autoencoder or a small CNN),
-then the video and 3D verticals. They also keep the extension menu, the application-fit
-verdicts and the explicit non-goals. Each step becomes its own milestone specification
-before implementation.
+The [next development steps](roadmap.md) order the post-M8 work: close the
+resident-execution gap and re-measure at production shapes, then the C1 tiled GEMM, then
+the first application vertical (deeper MLP/autoencoder or a small CNN), then the video
+and 3D verticals. They also keep the extension menu (layer/model ops, tensor
+representation, precision/kernels, scheduling, data I/O, training quality,
+verification/CI), the application-fit verdicts and the explicit non-goals. Each step
+becomes its own milestone specification before implementation.
+
+The [example guide](../../examples/README.md) records how the runtime works
+today, the datasets it has been verified on, and how to download, store and run
+them.
 
 ## Current requirements
 

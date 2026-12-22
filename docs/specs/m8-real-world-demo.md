@@ -93,9 +93,15 @@ STAB-08c evidence.
 
 ## Next development steps after M8
 
-M8 is the last step that only stabilizes what exists. The post-v1.0 work is ordered in
-the [next development steps](roadmap.md): the C1 tiled GEMM first (foundational,
-measured from OBS-06), then the first application vertical (deeper MLP/autoencoder or a
+M8 is the last step that only stabilizes what exists. Two decisions belong to it
+anyway, because they change what the frozen surface claims: the M5 closeout scope
+(STATE-05 parity, or the MLP/MSE/SGD-only scope declared the v1.0 limit) and whether the
+resident path is reachable from the workflow (FLOW-05) in v1.0. The roadmap's Step 1
+asks for both in writing before STAB-08a.
+
+The post-v1.0 work is ordered in the [next development steps](roadmap.md): close the
+resident-execution gap and re-measure OBS-06 at production shapes, then the C1 tiled
+GEMM (foundational), then the first application vertical (deeper MLP/autoencoder or a
 small CNN), then the video and 3D verticals. Those steps are not M8 scope: each becomes
 its own milestone specification with its own acceptance criterion before
 implementation.

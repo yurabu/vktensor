@@ -116,3 +116,4 @@ MNIST pilot and HIGGS evidence. Release is deferred.
   for numerical, synchronization, and residency checks.
 - [Crate specification](docs/specs/README.md): supported behavior, limits, and how to change the contract.
 - [Architecture and roadmap](docs/architecture.md): design rationale and proposed capabilities.
+- [Example guide](examples/README.md): how the runtime works, the datasets it is verified on, and how to download, store and run them.
