@@ -107,6 +107,7 @@ impl Args {
             model,
             optimizer,
             mode,
+            resident_replay: false,
             lr: self
                 .value("--lr")?
                 .unwrap_or(if optimizer == Optimizer::Sgd {

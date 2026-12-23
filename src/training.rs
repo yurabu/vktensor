@@ -93,23 +93,23 @@ impl Device {
 /// optimizer moments and the accepted update count. Produced by
 /// [`TrainingPlan::state`] and consumed by [`TrainingPlan::from_state`] and
 /// checkpoints.
-
-    /// Model layout.
 #[derive(Clone, Debug, PartialEq)]
-    /// Fixed batch size the plan was compiled for.
 pub struct TrainingState {
-    /// Feature count `D`.
+    /// Model layout.
     pub model: TrainingModel,
-    /// Hidden unit (center) count `H`.
+    /// Fixed batch size the plan was compiled for.
     pub batch_size: usize,
-    /// Output count `O`.
+    /// Feature count `D`.
     pub inputs: usize,
-    /// Loss function.
+    /// Hidden unit (center) count `H`.
     pub hidden: usize,
-    /// Optimizer and its hyperparameters.
+    /// Output count `O`.
     pub outputs: usize,
+    /// Loss function.
     pub loss: Loss,
+    /// Optimizer and its hyperparameters.
     pub optimizer: Optimizer,
+    /// Packed model parameters.
     pub parameters: Vec<f32>,
     /// In packed trainable-parameter order; empty for SGD.
     pub first_moments: Vec<f32>,

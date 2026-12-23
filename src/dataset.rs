@@ -26,10 +26,7 @@ pub enum Order {
     Sequential,
     /// Fisher-Yates v1, independently within each partition-local chunk.
     /// Changing chunk size changes the permutation. This is not global shuffle.
-    ChunkShuffle {
-        seed: u64,
-        epoch: u64,
-    },
+    ChunkShuffle { seed: u64, epoch: u64 },
 }
 
 #[derive(Clone, Debug)]

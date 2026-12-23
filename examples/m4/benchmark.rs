@@ -43,6 +43,7 @@ fn reference() -> Config {
         epochs: 20,
         patience: None,
         mode: Mode::Resident,
+        resident_replay: false,
         host_limit: 1024 << 20,
         device_limit: 1024 << 20,
     }

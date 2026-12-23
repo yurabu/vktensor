@@ -2,16 +2,21 @@ use super::{Arena, Loss, Optimizer, TrainingModel, TrainingState, training_stage
 use crate::{Device, Error, Result, Submission, Tensor, plan::Replay, tensor::Staging};
 use std::ops::Range;
 
-/// A fixed-shape MLP/MSE/SGD trainer with a pinned dataset and independent model state.
+/// A fixed-shape trainer with a pinned dataset and independent model state, covering
+/// every model, loss and optimizer combination the streaming path supports.
 /// The device cursor resumes at `updates % batches_per_epoch` in the supplied partition.
-pub struct ResidentTraining<'data> {
-    _dataset: [&'data Tensor; 2],
+pub struct ResidentTraining {
     replay: Replay,
     arena: Tensor,
     control: Tensor,
     status_slot: Staging,
     dims: [usize; 4],
+    model: TrainingModel,
+    loss: Loss,
+    optimizer: Optimizer,
     parameters: usize,
+    moments_start: usize,
+    trainable: usize,
     scheduled: u32,
 }
 
@@ -24,7 +29,7 @@ pub struct ResidentState {
     pub first_rejected_step: Option<u32>,
 }
 
-impl<'data> ResidentTraining<'data> {
+impl ResidentTraining {
     /// Updates per recorded block; a window is whole blocks plus one optional tail.
     pub const BLOCK_SIZE: u32 = 32;
     /// Maximum updates in one submitted window.
@@ -36,18 +41,11 @@ impl<'data> ResidentTraining<'data> {
     pub fn bind(
         device: &Device,
         initial: &TrainingState,
-        input: &'data Tensor,
-        target: &'data Tensor,
+        input: &Tensor,
+        target: &Tensor,
         partition: Range<usize>,
         learning_rate: f32,
     ) -> Result<Self> {
-        if (initial.model, initial.loss, initial.optimizer)
-            != (TrainingModel::Mlp, Loss::Mse, Optimizer::Sgd)
-        {
-            return Err(Error::InvalidTraining(
-                "resident execution requires MLP, MSE and SGD",
-            ));
-        }
         if !learning_rate.is_finite() || learning_rate <= 0.0 {
             return Err(Error::InvalidTraining(
                 "learning rate must be finite and positive",
@@ -57,9 +55,18 @@ impl<'data> ResidentTraining<'data> {
         input.on(&device.0)?;
         target.on(&device.0)?;
         let (rows, cols) = input.shape().matrix()?;
-        if cols != initial.inputs || target.shape().as_ref() != [rows, initial.outputs] {
+        if cols != initial.inputs {
             return Err(Error::Shape(
                 "resident dataset does not match training dimensions",
+            ));
+        }
+        let target_matches = match initial.loss {
+            Loss::Mse => target.shape().as_ref() == [rows, initial.outputs],
+            Loss::CrossEntropy => target.shape().as_ref() == [rows],
+        };
+        if !target_matches {
+            return Err(Error::Shape(
+                "resident target does not match the configured loss",
             ));
         }
         if partition.is_empty() || partition.end > rows {
@@ -85,7 +92,7 @@ impl<'data> ResidentTraining<'data> {
             outputs,
             initial.optimizer,
         )?;
-        let arena = layout.upload(device, &initial.parameters, None)?;
+        let arena = layout.upload(device, &initial.parameters, Some(initial))?;
         // Two exact 16-bit lanes per counter avoid rounding and FP32 denormal handling.
         let step = initial.updates;
         let control = device.upload([4], &[(step & 0xffff) as f32, (step >> 16) as f32, 0., 0.])?;
@@ -113,13 +120,17 @@ impl<'data> ResidentTraining<'data> {
         ];
         let replay = Replay::new(input, target, &control, stages, dynamic, Self::BLOCK_SIZE)?;
         Ok(Self {
-            _dataset: [input, target],
             replay,
             arena,
             control,
             status_slot,
             dims,
+            model: initial.model,
+            loss: initial.loss,
+            optimizer: initial.optimizer,
             parameters: layout.parameters,
+            moments_start: layout.moments_start,
+            trainable: layout.trainable,
             scheduled: step,
         })
     }
@@ -180,17 +191,27 @@ impl<'data> ResidentTraining<'data> {
             ));
         }
         let [batch_size, inputs, hidden, outputs] = self.dims;
+        let parameters = self.arena.download_range(0..self.parameters)?;
+        let (first_moments, second_moments) = if matches!(self.optimizer, Optimizer::AdamW(_)) {
+            let middle = self.moments_start + self.trainable;
+            (
+                self.arena.download_range(self.moments_start..middle)?,
+                self.arena.download_range(middle..middle + self.trainable)?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         Ok(TrainingState {
-            model: TrainingModel::Mlp,
+            model: self.model,
             batch_size,
             inputs,
             hidden,
             outputs,
-            loss: Loss::Mse,
-            optimizer: Optimizer::Sgd,
-            parameters: self.arena.download_range(0..self.parameters)?,
-            first_moments: Vec::new(),
-            second_moments: Vec::new(),
+            loss: self.loss,
+            optimizer: self.optimizer,
+            parameters,
+            first_moments,
+            second_moments,
             updates: status.accepted_steps,
         })
     }

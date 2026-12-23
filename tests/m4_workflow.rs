@@ -360,3 +360,61 @@ fn clustered_rbf_matches_across_modes_and_checks_resume_settings() {
     assert_eq!(snapshot(&stream).state.updates, saved.state.updates);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn resident_replay_trains_through_the_workflow_and_matches_per_step_dispatch() {
+    let device = hardware();
+    let data = fixture(false);
+    let root = env::temp_dir().join(format!("vktensor-m4-replay-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    // SGD through the GPU-resident replay path must be bit-identical to the
+    // per-step dispatch path: same shader, batch order and learning rate, and
+    // the replay run rebuilds the plan from device state losslessly each epoch.
+    let base = Config {
+        model: TrainingModel::Mlp,
+        optimizer: Optimizer::Sgd,
+        batch: 4,
+        hidden: 5,
+        epochs: 3,
+        mode: Mode::Resident,
+        ..Config::default()
+    };
+    let direct = root.join("direct");
+    let report = base
+        .fit(&device, &data, &direct, false, true, |row| {
+            assert_eq!(u64::from(row.updates), 4 * row.epoch);
+            assert_eq!(row.validation.rows, 4);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(report.test.unwrap().rows, 4);
+    let mut replay_cfg = base.clone();
+    replay_cfg.resident_replay = true;
+    let replay = root.join("replay");
+    let replay_report = replay_cfg
+        .fit(&device, &data, &replay, false, true, |row| {
+            assert_eq!(u64::from(row.updates), 4 * row.epoch);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(replay_report.test.unwrap().rows, 4);
+    compare(&direct, &replay);
+    // Resident replay needs the full dataset on the device, so it is rejected
+    // outside `Mode::Resident` before any GPU work happens.
+    let mut streaming = base;
+    streaming.resident_replay = true;
+    streaming.mode = Mode::Streaming {
+        chunk: 4,
+        shuffle: false,
+    };
+    assert!(
+        streaming
+            .fit(&device, &data, &root.join("stream"), false, false, |_| Ok(
+                ()
+            ))
+            .is_err()
+    );
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(device.validation_errors(), 0);
+}

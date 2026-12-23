@@ -9,9 +9,9 @@ adds classification, AdamW and checkpointed training.
 single-slot streaming and optional K-means++ initialization. The M4
 reference benchmarks passed on Intel Arc Pro B50; release is deferred.
 The [M5 vertical slice](specs/m5-gpu-resident-execution.md#implemented-vertical-slice)
-replays bounded MLP/MSE/SGD blocks on a bound dataset. It keeps Vulkan replay
-and retirement separate from training policy, and shares the M4 training
-kernels and state layout.
+replays bounded windows of a bound dataset for every model, loss and optimizer
+combination the streaming path supports. It keeps Vulkan replay and retirement
+separate from training policy, and shares the M4 training kernels and state layout.
 [M6](specs/m6-kernel-optimization.md) adds per-stage timestamp
 instrumentation and the parallel loss/finiteness reduction;
 [M7](specs/m7-async-overlap.md) bounds host-device transfers in an

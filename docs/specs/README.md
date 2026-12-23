@@ -19,8 +19,9 @@ defines the public training workflow, bounded streaming, MNIST
 classification and full HIGGS processing. Release is deferred.
 
 [M5 GPU-resident execution](m5-gpu-resident-execution.md) includes a verified
-MLP/MSE/SGD vertical slice with bounded replay and device-side scheduling.
-Compact metrics, broader model support and full acceptance remain open.
+vertical slice with bounded replay and device-side scheduling, now covering every
+model, loss and optimizer combination and reachable from the workflow. Compact
+metrics and full acceptance remain open.
 
 [M6 kernel optimization](m6-kernel-optimization.md) lowers per-update GPU compute
 time from measured M5 bottlenecks: per-stage timestamps, a parallel loss/finiteness

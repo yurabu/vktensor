@@ -1,6 +1,7 @@
 //! Fixed-shape training with either a resident dataset or one reusable upload slot.
 use crate::{
-    AdamW, Batch, Device, Error, Loss, Optimizer, Result, Tensor, TrainingModel, TrainingPlan,
+    AdamW, Batch, Device, Error, Loss, Optimizer, ResidentTraining, Result, Tensor, TrainingModel,
+    TrainingPlan,
     checkpoint::{self, Best, Checkpoint, Target, WORKFLOW_ORDER},
     dataset::{Dataset, Order, Split},
     initialization,
@@ -267,6 +268,11 @@ pub struct Config {
     pub patience: Option<u64>,
     /// Data movement mode.
     pub mode: Mode,
+    /// Train through the GPU-resident replay path instead of per-step dispatches.
+    /// Requires [`Mode::Resident`]: the dataset stays on the device and AdamW bias
+    /// correction runs on-device, so SGD is bit-identical to the streaming path
+    /// while AdamW matches within floating-point tolerance.
+    pub resident_replay: bool,
     /// Limits in bytes for dataset buffers, separate from the fixed training plan.
     pub host_limit: usize,
     pub device_limit: usize,
@@ -286,6 +292,7 @@ impl Default for Config {
             epochs: 20,
             patience: None,
             mode: Mode::Resident,
+            resident_replay: false,
             host_limit: usize::MAX,
             device_limit: usize::MAX,
         }
@@ -355,18 +362,20 @@ pub struct Epoch {
     /// Non-blocking completion polls during the measured pass.
     pub completion_polls: u64,
     /// Upload/download transfer submissions during the measured pass.
-    /// Compute submissions during the measured pass.
     pub transfer_submissions: u64,
-    /// Descriptor set writes during the measured pass.
+    /// Compute submissions during the measured pass.
     pub compute_submissions: u64,
-    /// Bytes pushed with `vkCmdPushConstants` during the measured pass.
+    /// Descriptor set writes during the measured pass.
     pub descriptor_writes: u64,
-    /// Bytes downloaded during the measured pass.
+    /// Bytes pushed with `vkCmdPushConstants` during the measured pass.
     pub push_constant_bytes: u64,
-    /// Host time spent recording and submitting work.
+    /// Bytes downloaded during the measured pass.
     pub download_bytes: u64,
+    /// Host time spent recording and submitting work.
     pub submission_seconds: f64,
+    /// Host time uploading dataset buffers to the device.
     pub upload_seconds: f64,
+    /// Bytes uploaded to the device during the measured pass.
     pub upload_bytes: u64,
     /// Host time inside training updates (submission plus waits).
     pub train_seconds: f64,
@@ -424,6 +433,11 @@ impl Config {
         }
         if self.epochs > u64::from(u32::MAX) / data.counts[0].div_ceil(self.batch) as u64 {
             return Err(Error::ResourceLimit("epoch budget exceeds update counter"));
+        }
+        if self.resident_replay && !matches!(self.mode, Mode::Resident) {
+            return Err(Error::InvalidTraining(
+                "resident replay requires the resident data mode",
+            ));
         }
         match self.mode {
             Mode::Resident => {
@@ -717,6 +731,31 @@ impl Config {
             )
         };
         let mut session = Session::new(self, device, data, memory)?;
+        // Resident replay trains a whole epoch on-device through one bound partition
+        // and exports a checkpoint state per epoch. It needs the full dataset on the
+        // device, so it is only valid in `Mode::Resident` (enforced by `layout`). The
+        // loss follows the dataset task; the target tensor is whichever slot `Buffers`
+        // populated, so the same binding serves regression and classification.
+        let mut run = if self.resident_replay {
+            let initial = plan.state()?;
+            let target = session
+                .buffers
+                .y
+                .as_ref()
+                .or_else(|| session.buffers.labels.as_ref().map(|l| &l.tensor))
+                .expect("a slot has one target tensor");
+            Some(ResidentTraining::bind(
+                device,
+                &initial,
+                &session.buffers.x,
+                target,
+                0..data.counts[0],
+                self.lr,
+            )?)
+        } else {
+            None
+        };
+        let updates = data.counts[0].div_ceil(self.batch) as u32;
         while next <= self.epochs
             && !self
                 .patience
@@ -724,6 +763,24 @@ impl Config {
         {
             let mut row = if next == 0 {
                 Epoch::default()
+            } else if let Some(run) = run.as_mut() {
+                let now = Instant::now();
+                let mut done = 0u32;
+                while done < updates {
+                    let chunk = (updates - done).min(ResidentTraining::MAX_WINDOW);
+                    run.prepare_steps(chunk)?;
+                    run.submit_steps(chunk)?.wait()?;
+                    done += chunk;
+                }
+                let state = run.training_state()?;
+                plan = TrainingPlan::from_state(device, &state)?;
+                let mut row = Epoch {
+                    epoch: next,
+                    updates: state.updates,
+                    ..Epoch::default()
+                };
+                row.train_seconds = now.elapsed().as_secs_f64();
+                row
             } else {
                 session.train(&mut plan, next, None)?
             };

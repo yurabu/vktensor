@@ -71,7 +71,7 @@ collide with the step IDs in the [step menu](#step-menu-candidate-extensions)):
 | H8 | Synchronous workflow (per-update wait); M7 07b deferred, 07c/07d pending | [M7 07b/c/d](m7-async-overlap.md) |
 | H9 | `maxStorageBufferRange` bounds the parameter/activation arena | `Buffer::requirements` |
 | H10 | At most four storage-buffer bindings per dispatch, and the training dispatch uses all four | [`Dispatch::slots`](../../src/plan.rs), `Device::new` limit check |
-| H11 | Resident execution covers 1 of the 12 model/loss/optimizer combinations and is not reachable from the workflow | [`ResidentTraining::bind`](../../src/training/resident.rs), [`workflow::Config`](../../src/workflow.rs) |
+| H11 | Closed: resident execution covers all 12 model/loss/optimizer combinations and is reachable from the workflow via `Config::resident_replay` | [`ResidentTraining::bind`](../../src/training/resident.rs), [`workflow::Config`](../../src/workflow.rs) |
 | H12 | Only `timelineSemaphore` and `synchronization2` are enabled; optional 1.2/1.3 features are probed, not enabled | `Device::new`, `DeviceInfo::enabled_features` |
 
 ## Ordered development steps
@@ -80,7 +80,7 @@ Respecting the project's stated philosophy - optimize the execution of what exis
 before adding model breadth ("deeper networks are a possible future workload, not a
 prerequisite for execution optimization") - and the two measured facts that order the
 work: the resident-execution path that removes the per-update host wait is implemented
-but not reachable from the workflow (H11), and the tiled GEMM gates most matrix-heavy
+and reachable from the workflow (H11 closed), and the tiled GEMM gates most matrix-heavy
 work once it is worth building:
 
 ### Step 1 - Close the M6/M7 evidence and land M8 (v1.0)
@@ -93,11 +93,10 @@ work once it is worth building:
   not required for M8 (they matter for large streamed training).
 - [M8](m8-real-world-demo.md): STAB-08a/b, DEMO-08, API-08 and RELEASE-08, the v1.0
   release. It is independent of the extension steps below.
-- Record two written decisions **before** STAB-08a freezes the surface, because both
-  change what the frozen API claims: (a) the M5 closeout scope - either the resident path
-  is extended beyond MLP/MSE/SGD (STATE-05) or its narrow scope is declared the v1.0
-  limit; (b) whether the resident path is reachable from the workflow (FLOW-05) in v1.0
-  or deferred. M6's entry gate already demands the first decision.
+- The two written decisions that change what the frozen API claims are now resolved: the
+  M5 closeout scope extends the resident path beyond MLP/MSE/SGD (STATE-05), and the
+  resident path is reachable from the workflow (FLOW-05). Record them as written decisions
+  **before** STAB-08a freezes the surface; M6's entry gate already demands the first decision.
 - Fold the release hygiene M8 does not yet name into RELEASE-08: a `LICENSE` file, a
   `CHANGELOG.md`, and a CI lane. The CPU gate is already green (14 host tests pass, the
   13 GPU tests are `#[ignore]`d), and `DeviceOptions::allow_software` makes a
@@ -110,14 +109,14 @@ work once it is worth building:
   kernel already takes the model, loss, optimizer and stage layout as constants, so
   parity is binding and arena-layout work rather than new kernels. It also unblocks M7
   SYNC-07c, which the M7 spec scopes against FLOW-05.
-- **STATE-05 parity** (or the written decision from Step 1 that keeps the narrow scope):
-  extend `ResidentTraining::bind` beyond MLP/MSE/SGD, or document that scope as the v1.0
-  boundary. Today the default `Config` (MLP + AdamW) is rejected, so the fastest path is
-  unreachable for the default configuration.
+- **STATE-05 parity** (done): `ResidentTraining::bind` now covers every model, loss and
+  optimizer combination the streaming path supports, so the default `Config` (MLP + AdamW)
+  trains through the resident path.
 - **METRIC-05:** a compact device-side metric summary so a window of updates does not
   download per-step losses.
-- **FLOW-05:** reach the resident path from `Config::fit` behind an explicit option, so
-  the workflow can submit a whole window with one `vkQueueSubmit2` and one host wait.
+- **FLOW-05** (done): the resident path is reachable from `Config::fit` behind the
+  `resident_replay` option, so the workflow can submit a whole window with one
+  `vkQueueSubmit2` and one host wait.
   Resolve the naming collision in the docs while doing it: the workflow's `Mode::Resident`
   means *dataset* residency, not M5 replay.
 - **Re-measure OBS-06 at production shapes** (HIGGS/MNIST dimensions, batch 1,024+)
@@ -357,12 +356,12 @@ later step.
 | F8 | Device-side RNG, dropout, label smoothing | Yes | Medium / Low-Medium | a deterministic device RNG consistent with the host `seed` |
 
 Notes.
-- **F1/F2 are the highest payoff-per-effort items in this document.** They close a
-  functional gap in the current release story rather than adding a feature: the default
-  `Config` is MLP + AdamW + `Mode::Resident`, and `ResidentTraining::bind` rejects
-  AdamW, so "GPU-resident execution" is today a low-level API capability and not a
-  workflow capability. Until F1/F2 land, the honest v1.0 claim is the streamed or
-  per-update-resident path, not the M5 replay scheduler.
+- **F1/F2 have landed** (Step 2), closing the functional gap in the release story rather
+  than adding a feature: the default `Config` is MLP + AdamW + `Mode::Resident`, and
+  `ResidentTraining::bind` now accepts every model, loss and optimizer combination, so
+  "GPU-resident execution" is a workflow capability, not only a low-level API one. The
+  honest v1.0 claim now includes the M5 replay scheduler, not just the streamed or
+  per-update-resident path.
 - **F4-F6** are kernel-constant and arena-layout changes: the training kernel already
   reads the stage layout and hyperparameters as constants, and the resident control
   record already carries the learning rate as bits in a dynamic slot. They need a
@@ -426,7 +425,7 @@ M7 07c/07d (D1) is independent and matters for large streamed training.
 G1-G6 (CI, license, property tests, oracle, benchmarks) run alongside every step.
 ```
 
-The two most important ordering facts: **the resident-execution gap (H11) is the cheapest
+The two most important ordering facts: **the resident-execution path (H11) is the cheapest
 large win and gates M7 SYNC-07c**, and **C1 (tiled GEMM) is the prerequisite for almost
 every matrix-heavy application.** A1 (deeper MLP) and the RBF head benefit from C1; A4
 (conv) and A7 (attention) depend on it; B1 (rank-4) is the representation prerequisite
@@ -460,10 +459,10 @@ out of scope).
   [M4](m4-scalable-training.md)). MLP and RBF with MSE/CE and SGD/AdamW, resident or
   streamed, with checkpoints and a `Predictor`. No extension needed; this is the v1.0
   story.
-  One caveat from the code review: the M5 resident replay path covers only MLP/MSE/SGD
-  and is not reachable from the workflow (H11), so the *throughput* claim for this row is
-  bounded until Step 2 (F1/F2) lands or the limit is documented as a v1.0 boundary. The
-  correctness and usability claims are unaffected.
+  The earlier caveat that the M5 resident replay path covered only MLP/MSE/SGD and was not
+  reachable from the workflow (H11) is resolved: resident replay now covers every
+  combination and is reachable via `Config::resident_replay`, so the *throughput* claim for
+  this row is no longer bounded by that limit.
 - **Deep MLP / autoencoder - Near.** A1 (multi-scratch), benefits from C1. The M2
   "real image reconstruction" fixture is an autoencoder over flattened pixels; a
   decoder is a mirrored MLP.

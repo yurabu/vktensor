@@ -54,7 +54,7 @@ float difference(uint xBase, uint i, uint j, uint k) {
 
 bool finite(float v) { return !isnan(v) && !isinf(v); }
 
-vec3 candidate(uint index, uint bias, uint head, uint headBias, uint count, uint moments) {
+vec3 candidate(uint index, uint bias, uint head, uint headBias, uint count, uint moments, float correction1, float correction2) {
     float grad = A[count + index];
     float rate = uintBitsToFloat(p.rate);
     if (p.adam == 0u) { return vec3(A[index] - rate * grad, 0.0, 0.0); }
@@ -65,8 +65,8 @@ vec3 candidate(uint index, uint bias, uint head, uint headBias, uint count, uint
     float b2 = uintBitsToFloat(p.beta2);
     float m = b1 * A[slot] + (1.0 - b1) * grad;
     float v = b2 * A[slot + n] + (1.0 - b2) * grad * grad;
-    float mHat = m / uintBitsToFloat(p.correction1);
-    float root = sqrt(v) / sqrt(uintBitsToFloat(p.correction2));
+    float mHat = m / correction1;
+    float root = sqrt(v) / sqrt(correction2);
     bool decay = (p.model == 0u && index < bias) || (index >= head && index < headBias);
     float weight = decay ? A[index] * (1.0 - rate * uintBitsToFloat(p.decay)) : A[index];
     return vec3(weight - rate * mHat / (root + uintBitsToFloat(p.epsilon)), m, v);
@@ -108,6 +108,20 @@ void main() {
 #else
     uint valid = p.valid;
 #define BATCH_ROW ((p.start + i * p.stride) % p.rows)
+#endif
+
+    // AdamW bias correction. A replay block is recorded before any step is
+    // accepted, so the host cannot bake the correction into the push constants;
+    // the resident kernel derives it from the device's accepted-step counter,
+    // matching the host formula `1 - beta^step` with `step` the one-based index
+    // of this update. The non-resident kernel keeps reading the host-supplied
+    // correction bits, so single-step semantics are unchanged.
+#ifdef RESIDENT
+    float correction1 = 1.0 - pow(uintBitsToFloat(p.beta1), float(step));
+    float correction2 = 1.0 - pow(uintBitsToFloat(p.beta2), float(step));
+#else
+    float correction1 = uintBitsToFloat(p.correction1);
+    float correction2 = uintBitsToFloat(p.correction2);
 #endif
 
     if (p.op == 0u) {
@@ -234,7 +248,7 @@ void main() {
             float grad = A[count + k];
             bool fine;
             if (p.adam == 0u) {
-                fine = finite(grad) && finite(candidate(k, bias, head, headBias, count, moments).x);
+                fine = finite(grad) && finite(candidate(k, bias, head, headBias, count, moments, correction1, correction2).x);
             } else {
                 uint slot = candidates + k - first;
                 fine = finite(grad) && finite(A[slot]) && finite(A[slot + n])
@@ -281,7 +295,7 @@ void main() {
         uint index = i * width + j;
         if (index < count && index >= first) {
             if (p.adam == 0u) {
-                A[index] = candidate(index, bias, head, headBias, count, moments).x;
+                A[index] = candidate(index, bias, head, headBias, count, moments, correction1, correction2).x;
             } else {
                 uint slot = index - first;
                 A[index] = A[candidates + slot];
@@ -312,7 +326,7 @@ void main() {
         uint index = i * width + j;
         if (index < count && index >= first) {
             uint slot = candidates + index - first;
-            vec3 next = candidate(index, bias, head, headBias, count, moments);
+            vec3 next = candidate(index, bias, head, headBias, count, moments, correction1, correction2);
             A[slot] = next.x;
             A[slot + n] = next.y;
             A[slot + 2u * n] = next.z;

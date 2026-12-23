@@ -1,8 +1,10 @@
 # M5 plan: GPU-resident execution with fewer host waits
 
-**Status:** The low-level MLP/MSE/SGD vertical slice and a paired runner are
-implemented. RBF, classification, AdamW, metric reduction and workflow
-integration remain open. The M4 implementation baseline is commit `7bf7f07`;
+**Status:** The low-level vertical slice and a paired runner are implemented.
+Resident replay now covers every model, loss and optimizer combination the
+streaming path supports and is reachable from the workflow behind
+`Config::resident_replay`. Metric reduction and full acceptance remain open.
+The M4 implementation baseline is commit `7bf7f07`;
 its [benchmark](../../examples/m4/README.md#scale-04-and-perf-04) exposes OBS-05
 counters.
 
