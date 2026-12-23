@@ -295,7 +295,6 @@ fn training_stages(
                 values[3],
             ],
             arena,
-            resident,
         )
     };
     let mut stages = vec![

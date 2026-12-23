@@ -114,7 +114,7 @@ impl ResidentTraining {
             learning_rate.to_bits(),
             0,
             0,
-            1, // Training, not prediction.
+            2, // Resident replay: rows and bias correction come from the device.
             0,
             0,
         ];

@@ -22,17 +22,14 @@ layout(push_constant) uniform Constants {
     uint beta2;
     uint epsilon;
     uint decay;
-#ifdef RESIDENT
-    uint partition_start;
-    uint partition_rows;
-    uint reserved;
-    uint batches;
-#else
-    uint start;
-    uint stride;
-    uint rows;
-    uint valid;
-#endif
+    // Control words, interpreted by `training` (0 predict, 1 streaming step,
+    // 2 resident replay):
+    //   streaming: t0 start, t1 stride, t2 rows, t3 valid
+    //   resident:  t0 partition_start, t1 partition_rows, t2 reserved, t3 batches
+    uint t0;
+    uint t1;
+    uint t2;
+    uint t3;
     uint rate;
     uint stepLow;
     uint stepHigh;
@@ -90,39 +87,48 @@ void main() {
     uint n = count - first;
     uint candidates = moments + 2u * n;
 
-#ifdef RESIDENT
-    // The singleton status/advance stages are the only control writers.
-    if (p.op == 9u && (i != 0u || j != 0u)) { return; }
-    if (Y[2] != 0.0 || Y[3] != 0.0) { return; }
-    uint accepted = uint(Y[0]) | (uint(Y[1]) << 16u);
-    uint step = accepted + 1u;
-    if (p.op == 9u) {
-        Y[0] = float(step & 0xffffu);
-        Y[1] = float(step >> 16u);
-        return;
+    // `training == 2` selects the resident replay path: the batch rows and the
+    // AdamW bias correction come from the device's accepted-step counter and the
+    // control record instead of the host, so one recorded block serves any window.
+    bool resident = p.training == 2u;
+    uint step = 0u;
+    uint start = 0u;
+    uint valid = 0u;
+    if (resident) {
+        // The singleton status/advance stages are the only control writers.
+        if (p.op == 9u && (i != 0u || j != 0u)) { return; }
+        if (Y[2] != 0.0 || Y[3] != 0.0) { return; }
+        uint accepted = uint(Y[0]) | (uint(Y[1]) << 16u);
+        step = accepted + 1u;
+        if (p.op == 9u) {
+            Y[0] = float(step & 0xffffu);
+            Y[1] = float(step >> 16u);
+            return;
+        }
+        uint offset = (accepted % p.t3) * p.b;
+        start = p.t0 + offset;
+        valid = min(p.b, p.t1 - offset);
+    } else {
+        start = p.t0;
+        valid = p.t3;
     }
-    uint offset = (accepted % p.batches) * p.b;
-    uint start = p.partition_start + offset;
-    uint valid = min(p.b, p.partition_rows - offset);
-#define BATCH_ROW (start + i)
-#else
-    uint valid = p.valid;
-#define BATCH_ROW ((p.start + i * p.stride) % p.rows)
-#endif
+#define BATCH_ROW (resident ? (start + i) : ((start + i * p.t1) % p.t2))
 
     // AdamW bias correction. A replay block is recorded before any step is
     // accepted, so the host cannot bake the correction into the push constants;
-    // the resident kernel derives it from the device's accepted-step counter,
+    // the resident path derives it from the device's accepted-step counter,
     // matching the host formula `1 - beta^step` with `step` the one-based index
-    // of this update. The non-resident kernel keeps reading the host-supplied
+    // of this update. The streaming path keeps reading the host-supplied
     // correction bits, so single-step semantics are unchanged.
-#ifdef RESIDENT
-    float correction1 = 1.0 - pow(uintBitsToFloat(p.beta1), float(step));
-    float correction2 = 1.0 - pow(uintBitsToFloat(p.beta2), float(step));
-#else
-    float correction1 = uintBitsToFloat(p.correction1);
-    float correction2 = uintBitsToFloat(p.correction2);
-#endif
+    float correction1;
+    float correction2;
+    if (resident) {
+        correction1 = 1.0 - pow(uintBitsToFloat(p.beta1), float(step));
+        correction2 = 1.0 - pow(uintBitsToFloat(p.beta2), float(step));
+    } else {
+        correction1 = uintBitsToFloat(p.correction1);
+        correction2 = uintBitsToFloat(p.correction2);
+    }
 
     if (p.op == 0u) {
         if (i >= valid) { return; }
@@ -163,11 +169,9 @@ void main() {
         if (p.training != 0u && i < valid) {
             A[outputBase + i * p.o + j] = p.classes == 0u ? value - A[tBase + i * p.o + j] : value;
         }
-#ifndef RESIDENT
         else if (p.training == 0u) {
             Y[i * p.o + j] = value;
         }
-#endif
     } else if (p.op == 3u) {
         if (i >= valid || j >= p.h) { return; }
         float sum = 0.0;
@@ -273,23 +277,21 @@ void main() {
             if (p.classes == 0u) { total /= float(valid * p.o); }
             else { total /= float(valid); }
             bool reject = !finite(total) || partialOk[0] == 0u;
-#ifdef RESIDENT
-            if (reject) {
-                Y[2] = float(step & 0xffffu);
-                Y[3] = float(step >> 16u);
+            if (resident) {
+                if (reject) {
+                    Y[2] = float(step & 0xffffu);
+                    Y[3] = float(step >> 16u);
+                }
+            } else {
+                if (reject && A[status] == 0.0 && A[status + 1u] == 0.0) {
+                    A[status] = float(p.stepLow);
+                    A[status + 1u] = float(p.stepHigh);
+                }
+                Y[0] = total;
             }
-#else
-            if (reject && A[status] == 0.0 && A[status + 1u] == 0.0) {
-                A[status] = float(p.stepLow);
-                A[status + 1u] = float(p.stepHigh);
-            }
-            Y[0] = total;
-#endif
         }
     } else if (p.op == 6u) {
-#ifndef RESIDENT
-        if (A[status] != 0.0 || A[status + 1u] != 0.0) { return; }
-#endif
+        if (!resident && (A[status] != 0.0 || A[status + 1u] != 0.0)) { return; }
         uint width = min(count, 256u);
         if (j >= width) { return; }
         uint index = i * width + j;

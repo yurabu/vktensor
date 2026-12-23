@@ -24,7 +24,6 @@ enum Kernel {
     Relu,
     Gaussian,
     Training,
-    TrainingResident,
 }
 
 impl Kernel {
@@ -34,9 +33,6 @@ impl Kernel {
             Self::Relu => include_bytes!(concat!(env!("OUT_DIR"), "/relu.spv")),
             Self::Gaussian => include_bytes!(concat!(env!("OUT_DIR"), "/gaussian.spv")),
             Self::Training => include_bytes!(concat!(env!("OUT_DIR"), "/training.spv")),
-            Self::TrainingResident => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/training_resident.spv"))
-            }
         }
     }
 }
@@ -99,14 +95,9 @@ impl Dispatch {
         cols: usize,
         constants: [u32; 12],
         arena: &Tensor,
-        resident: bool,
     ) -> Self {
         Self {
-            kernel: if resident {
-                Kernel::TrainingResident
-            } else {
-                Kernel::Training
-            },
+            kernel: Kernel::Training,
             dims: [rows as u32, cols as u32, 0],
             slots: [
                 Some(Slot::Input),
@@ -132,7 +123,7 @@ struct Resources {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     descriptors: vk::DescriptorPool,
-    pipelines: [vk::Pipeline; 5],
+    pipelines: [vk::Pipeline; 4],
     timestamps: vk::QueryPool,
 }
 
@@ -162,7 +153,7 @@ impl Resources {
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             descriptors: vk::DescriptorPool::null(),
-            pipelines: [vk::Pipeline::null(); 5],
+            pipelines: [vk::Pipeline::null(); 4],
             timestamps: vk::QueryPool::null(),
         };
         let raw = &context.raw;

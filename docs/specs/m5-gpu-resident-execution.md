@@ -13,8 +13,9 @@ counters.
 [`ResidentTraining`](../../src/training/resident.rs) binds a fixed dataset,
 partition and learning rate to a separate model initialized from
 `TrainingState`. It shares the arena layout, stage order and math with M4;
-the [resident shader variant](../../shaders/training.comp) changes only the
-schedule, failure guard and step commit. The trainer holds immutable input
+the [training shader](../../shaders/training.comp) selects resident mode at
+runtime from a push constant and changes only the schedule, failure guard and
+step commit. The trainer holds immutable input
 borrows, and the scheduler retains Vulkan resources until the window
 completes, even if the caller drops the ticket.
 
