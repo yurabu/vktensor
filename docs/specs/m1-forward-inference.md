@@ -17,6 +17,13 @@ autodiff, graph optimization, autotuning, mixed precision, multiple queues,
 dynamic shapes or performance claims. Do not build a general graph compiler
 before these two fixed sequences work.
 
+## Adaptive training compatibility (planned)
+
+[STAT-09](adaptive-training.md) scores labeled rows outside the forward
+plan. Keep raw predictions and logits unchanged. On the same snapshot,
+compare outputs with and without scoring enabled and rerun RUN-01 with
+scoring disabled. No labels, threshold state or readback in inference.
+
 ## Public contract
 
 The following is API notation, not compilable Rust.

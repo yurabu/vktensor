@@ -153,6 +153,15 @@ Also interrupt during a chunk, restart from the last completed epoch and
 verify the result. Test changed input content, shuffle settings and a
 restart just before early stopping.
 
+## Adaptive training compatibility (planned)
+
+The [adaptive runner](adaptive-training.md) must not bypass CKPT-04
+checks to append rows. Add a training-only shard reader using frozen
+parent transforms and a generation-specific order identity. Test a batch
+spanning two shards, unchanged validation/test membership, and rejection
+when the anchor plan or ID checks exceed MEM-04. Compare paired statistics
+for sequential resident and streamed execution with uneven chunk sizes.
+
 ## CLASS-04: MNIST classification
 
 Use local [MNIST](https://yann.lecun.com/exdb/mnist/) IDX images and labels.

@@ -33,6 +33,14 @@ performance but sets no throughput floor or requirement that one model win.
 | M2.4 | Reproducible comparison runner and CSV output | Compare all three configurations on synthetic data, Concrete and Wine Quality |
 | M2.5 | Real image reconstruction | Export matched reconstructions, error maps and held-out pixel scores |
 
+## Adaptive training compatibility (planned)
+
+[CTRL-09](adaptive-training.md) changes only the rate between epochs.
+Keep MSE gradients and the fixed-rate benchmarks unchanged. Replay a
+recorded rate sequence against the FP64 SGD reference for all three
+models including a partial batch. A flagged row still contributes to
+the update; the error fence is not a gradient clip or benchmark target.
+
 ## Training contract
 
 ### TRAIN-01: Loss and updates

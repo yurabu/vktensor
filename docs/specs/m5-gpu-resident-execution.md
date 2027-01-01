@@ -189,6 +189,22 @@ the saved epoch and update count. Test old-to-new and new-to-old continuation
 with identical order. No mid-window checkpoint or serialization of Vulkan
 resources is required.
 
+### Adaptive replay follow-up (FLOW-09, planned)
+
+[Adaptive training](adaptive-training.md) requires two changes beyond
+FLOW-05. The [resident binding](../../src/training/resident.rs) fixes the
+rate and derives the cursor from lifetime updates modulo batches per
+epoch. After extension that can skip the first batch. Add an explicit
+generation-local cursor for the adaptive binding only; preserve the
+global optimizer step. On a rate cut, finish the window, verify status
+and rebind from completed state before submitting the next epoch.
+Measure rebinding outside the warmed window but inside end-to-end time.
+
+METRIC-05 loss totals alone cannot recover paired variance. Initially
+use explicit M4 validation exports outside replay; account for those bytes
+separately and do not claim the 64-byte summary for that path. Check
+that no host decision or transfer enters a replay window.
+
 ## Measurement and acceptance
 
 ### OBS-05: Instrument the baseline first

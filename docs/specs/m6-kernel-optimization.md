@@ -201,6 +201,11 @@ map on a production workload justifies them.
 
 ## Follow-up work, not release gates
 
+- For [STAT-09](adaptive-training.md), profile paired validation separately
+  from the training loss reduction. Only replace the host oracle if
+  measured costs justify it. Merge partial counts, means and centered
+  sums of squares including the between-group term; test unequal tails,
+  large offsets and near-threshold decisions against FP64.
 - General tiling / shared-memory GEMM and fused Gaussian kernels once per-stage data
   justifies them.
 - A resident-path per-stage profile using per-block submissions (bounded, not per-update)

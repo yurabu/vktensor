@@ -223,6 +223,28 @@ The workflow estimates model, dataset, scratch, and staging bytes and
 rejects configurations that exceed the host or device dataset budget.
 It does not silently change the batch size, execution mode, or device.
 
+## Proposed adaptive workflow
+
+The [F9 implementation plan](specs/adaptive-training.md) adds a host
+controller above the existing training plans, not a third optimizer.
+Today [fit](../src/workflow.rs) uses one rate, strict validation best
+and optional patience. The proposed path separates three decisions:
+
+| Owner | Input and responsibility |
+|---|---|
+| Dataset | Bind immutable training shards to the original split and transforms. Only explicit extension can add rows. |
+| Evaluation | Stream valid labeled rows through current and anchor snapshots. Compute a model-specific error fence and paired progress statistics without retaining per-row history. |
+| Controller | Choose the next epoch's rate or stop. Keep the progress anchor separate from the lowest-loss model. |
+| Persistence | Publish the decision and latest, best and anchor references together. Resume the same generation or fork best into a new one. |
+| Execution | Run one fixed-rate epoch at a time. Keep optimizer age global and batch position local to the generation. |
+
+The ordering is train, verify completion, validate, decide, publish, then
+notify. Epoch zero skips training. A failure before publication must leave
+the previous restart point intact. No per-update statistics readback or
+new inference dependency is required. The first implementation pays for
+a second validation forward pass; measure that cost separately from
+training and include both snapshots in admission checks.
+
 ## Evolution and verification
 
 1. [M1: real Vulkan forward passes](specs/m1-forward-inference.md) for both models, independent CPU

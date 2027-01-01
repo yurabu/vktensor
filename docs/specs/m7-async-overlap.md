@@ -73,6 +73,13 @@ describes. Do not queue training past a decision that can stop or alter it.
 metric match the synchronous reference; host waits per epoch drop from `O(updates)` to
 `O(boundaries)`.
 
+**Planned [CTRL-09](adaptive-training.md) boundary:** retain each validation
+chunk until both current and anchor reads retire. Pair results in source
+order even if transfers complete out of order. Do not submit the next
+epoch until the decision is durable and progress succeeds. Compare the
+rate sequence, stop epoch and accepted updates with synchronous execution;
+inject a failed publication and verify no additional updates execute.
+
 ### SYNC-07d: Optional separate transfer queue
 
 Where the device exposes a second queue family with `TRANSFER` capability, route copies

@@ -93,14 +93,17 @@ STAB-08c evidence.
 
 ## Next development steps after M8
 
-M8 is the last step that only stabilizes what exists. Two decisions belong to it
-anyway, because they change what the frozen surface claims: the M5 closeout scope
-(STATE-05 parity, or the MLP/MSE/SGD-only scope declared the v1.0 limit) and whether the
-resident path is reachable from the workflow (FLOW-05) in v1.0. The roadmap's Step 1
-asks for both in writing before STAB-08a.
+M8 stabilizes the existing workflow. Document STATE-05 parity and opt-in
+FLOW-05 replay before STAB-08a. Keep fixed-rate training and strict
+same-dataset resume in DEMO-08.
 
-The post-v1.0 work is ordered in the [next development steps](roadmap.md): close the
-resident-execution gap and re-measure OBS-06 at production shapes, then the C1 tiled
+The separate [DEMO-09 plan](adaptive-training.md) adds a labeled error
+report, a restart after a rate cut and a child run with new training rows.
+Show that ordinary resume rejects the changed dataset and the original
+predictor still works. This is not an M8 release gate.
+
+The post-v1.0 work is ordered in the [next development steps](roadmap.md): develop
+F9 alongside compact metrics and production-shape OBS-06, then the C1 tiled
 GEMM (foundational), then the first application vertical (deeper MLP/autoencoder or a
 small CNN), then the video and 3D verticals. Those steps are not M8 scope: each becomes
 its own milestone specification with its own acceptance criterion before

@@ -20,9 +20,9 @@ pass below revises part of this conclusion.
 
 **Re-score note (code and feature review, second pass):** a review of the implemented
 surface (`src/`, `shaders/`, the M5-M8 specs) and of the Khronos feature structs changed
-the plan in four ways, each recorded where it lands. (1) The resident-execution path
-covers one of the twelve model/loss/optimizer combinations and is not reachable from the
-workflow, so closing it is a new step ahead of C1 (Step 2). (2) The OBS-06 map that
+the plan in four ways, each recorded where it lands. (1) The original
+single-combination resident path now covers all twelve combinations and
+is reachable from the workflow; compact metrics remain open. (2) The OBS-06 map that
 justifies C1 was captured on a small fixture, so C1 is now gated on a production-shape
 re-measurement rather than on the fixture map alone. (3) The precision items are
 feature-gated rather than extension-gated, but 16-bit storage is optional until Vulkan
@@ -102,7 +102,15 @@ work once it is worth building:
   13 GPU tests are `#[ignore]`d), and `DeviceOptions::allow_software` makes a
   software-Vulkan CI lane possible without dedicated hardware.
 
-### Step 2 - Close the resident-execution gap and re-measure at production shapes
+### Step 2 - Adaptive training, compact metrics and production measurements
+
+- **F9: [Adaptive training and additional data](adaptive-training.md).**
+  Start with host error statistics and paired progress decisions, then
+  durable restart and explicit extension from best. Integrate replay only
+  after local batch position is independent of optimizer age. Finish with
+  matched regression and classification trials. This track needs neither
+  C1 nor a device-side schedule; it does not block production profiling.
+  Evaluate quality and total cost separately from kernel speedups.
 
 - **Why ahead of C1:** the resident scheduler is the only mechanism that removes the
   per-update host wait (H8), and it is the cheapest large win available - the training
@@ -354,6 +362,7 @@ later step.
 | F6 | SGD momentum / Nesterov; weight-decay decoupling checks | Yes | Low / Low-Medium | - |
 | F7 | More losses and metrics (Huber, MAE; accuracy/F1 on device) | Yes | Low-Medium / Medium | F3 |
 | F8 | Device-side RNG, dropout, label smoothing | Yes | Medium / Low-Medium | a deterministic device RNG consistent with the host `seed` |
+| F9 | [Adaptive error limits, plateau control and additional training shards](adaptive-training.md) | Proposed | Medium / High | M3 state, M4 evaluation and data; F1/F2 for replay only |
 
 Notes.
 - **F1/F2 have landed** (Step 2), closing the functional gap in the release story rather
@@ -400,6 +409,9 @@ Notes.
 ## What gates what
 
 ```text
+M3 checkpoints + M4 workflow --> STAT-09 --> CTRL-09 --> STATE-09
+    STATE-09 + resident binding changes --> FLOW-09 --> DEMO-09
+
 M5 STATE-05 / METRIC-05 / FLOW-05 (Step 2, axis F)
     |
     +--> M7 SYNC-07c (queued training at decision boundaries)

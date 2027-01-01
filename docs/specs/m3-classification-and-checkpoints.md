@@ -150,6 +150,14 @@ all three models with a partial tail. Test truncated, corrupt, incompatible
 and unsupported files, and interrupted replacement. Do not promise bitwise
 training reproducibility across GPU vendors.
 
+## Adaptive training compatibility (planned)
+
+[STATE-09](adaptive-training.md) adds a versioned run manifest, not
+optional trailing fields in v1. Test a restart with distinct latest,
+best and progress anchor. Check class order and stable per-row CE, and
+compare AdamW moments and bias correction across both a rate cut and a
+generation change. Retain CKPT-03 mismatch rejection and v1 prediction.
+
 ## DATA-03: End-to-end acceptance
 
 Provide one runnable Rust example with train, resume and predict modes.
