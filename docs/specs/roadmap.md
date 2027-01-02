@@ -6,9 +6,10 @@ directions became [ordered development steps](#ordered-development-steps). It is
 requirement change and does not alter any milestone's acceptance criteria. Each step
 becomes its own milestone specification with a stable ID, an observable acceptance
 criterion and explicit exclusions before implementation, per the
-[crate specification](README.md) process. [M8](m8-real-world-demo.md) is the next
-milestone; the steps after it are ordered here. Re-score this plan when the OBS-06
-per-op map and the M7 overlap measurements land on the reference GPU.
+[crate specification](README.md) process. Adaptive training now takes
+precedence over [M8](m8-real-world-demo.md), replay, and model expansion.
+The numbered steps below are secondary tracks, not gates for adaptive
+delivery. Re-score them against the adaptive workload.
 
 **Re-score note (reference GPU):** the OBS-06 per-stage map has been captured on the
 Intel Arc Pro B50 reference GPU together with the KERN-06d verification (M6). On the
@@ -75,6 +76,22 @@ collide with the step IDs in the [step menu](#step-menu-candidate-extensions)):
 | H12 | Only `timelineSemaphore` and `synchronization2` are enabled; optional 1.2/1.3 features are probed, not enabled | `Device::new`, `DeviceInfo::enabled_features` |
 
 ## Ordered development steps
+
+### Primary track - Adaptive training
+
+1. Land and verify same-dataset resume with resident data and bounded
+   streaming. Publish the optimizer state and controller decision before
+   notifying callers.
+2. Explicit extension with training-only shards and frozen parent transforms
+   is implemented. Compare against retraining from scratch before claiming a
+   quality or cost advantage.
+3. The [first real-data benchmark](adaptive-training.md#real-data-benchmark)
+   compares extension with retraining. Next, benchmark a genuine incoming
+   cohort with an independent audit split. Bring replay and compact metrics
+   back only if profiling justifies them. The fixed-rate runner remains a
+   comparison, not a compatibility gate.
+
+See [STAT-09 through DEMO-09](adaptive-training.md) for acceptance checks.
 
 Respecting the project's stated philosophy - optimize the execution of what exists
 before adding model breadth ("deeper networks are a possible future workload, not a
@@ -560,7 +577,7 @@ Two rules added by the code and feature review:
 - [M5](m5-gpu-resident-execution.md) - resident scheduler and measured M4/M5 throughput.
 - [M6](m6-kernel-optimization.md) - per-stage instrumentation (OBS-06) and kernel work items.
 - [M7](m7-async-overlap.md) - transfer overlap (07a done; 07b deferred; 07c/07d pending).
-- [M8](m8-real-world-demo.md) - v1.0 and end-to-end demonstration (next milestone).
+- [M8](m8-real-world-demo.md) - v1.0 and end-to-end demonstration (secondary track).
 - Khronos registry and Vulkan reference pages, used for the feature-availability facts in
   axis C and the Step 3 binding/arena note:
   [`VkPhysicalDeviceVulkan12Features`](https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceVulkan12Features.html),

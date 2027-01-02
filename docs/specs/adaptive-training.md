@@ -1,10 +1,23 @@
 # Adaptive training and additional data (F9)
 
-**Status:** Proposed implementation plan, not a runtime capability. This
-opt-in workflow builds on [M4](m4-scalable-training.md) and is independent
-of the M8 release gate. It changes neither the loss being differentiated
-nor the default fixed-rate workflow. Start with labeled tabular regression
+**Status:** STAT-09 host statistics, CTRL-09, durable resume, and extension
+with training-only CSV shards are implemented. The first [real-data
+benchmark](#real-data-benchmark) is recorded below; GPU replay is deferred.
+This is the primary workflow,
+building on [M4](m4-scalable-training.md). It changes neither the loss being
+differentiated nor the fixed-rate benchmark baseline. Start with labeled tabular regression
 and classification, all existing models, SGD and AdamW.
+
+Call [`workflow::fit`](../../src/workflow/adaptive/runner.rs) with a standard
+`Config` and `Run::Start` (new directory) or `Run::Resume` (existing run).
+Use resident data or
+bounded streaming; leave `patience` unset and `resident_replay` disabled.
+The progress hook runs after manifest publication; a callback failure leaves
+the published epoch resumable.
+The report returns the best training state and its error limit. Validation
+rows are the only rows scored for decisions; test scoring is opt-in.
+Validation fence exceedance reporting is deferred; `ErrorLimit::screen`
+can already score a supplied iterator of labeled errors.
 
 ## STAT-09: Learn an error limit
 
@@ -76,34 +89,33 @@ all three are epoch zero, with zero stale epochs and zero rate cuts.
 
 ## STATE-09: Exact restart versus more data
 
-Proposed additive API: a separate adaptive runner taking the existing
-`Config` plus an explicit operation: start, resume, or extend from a
-specified parent run into a fresh directory. Do not add mandatory fields
-to public structs or make `resume` permissive.
+The primary runner takes `Config` and an explicit start, resume, or extend
+operation. Extension always creates a fresh run directory. Resume does not
+accept changed data.
 
 **Resume** requires identical data, ordered sources, partitions, transforms,
 model, optimizer, initial rate, batch, seed, ordering and policy version.
 Allow increasing the epoch cap. Restore latest and verify best and anchor
-before training. Preserve the existing [v1 format](../../src/checkpoint.rs)
-for ordinary runs and predictor exports. A v1 file alone lacks adaptive
-state: reject it for adaptive resume or extension.
+before training. Adaptive snapshots reuse the [snapshot codec](../../src/checkpoint.rs)
+with a distinct run-order tag. A standalone snapshot can be used for
+prediction but cannot resume training without its adaptive manifest.
 
 **Extend** starts from the parent's **best** complete snapshot, including
 its optimizer moments and accepted step. Use its saved next rate as the
 child's starting rate, subject to the same checks. Validate before writing:
 
 - Require the original sources plus nonempty, immutable training-only
-  shards. Verify parent identity, content fingerprints, schema, ordered
-  columns, target units, class mapping and finite values. Reject unknown
-  classes, repeated shards and overlap with held-out examples. Require
-  stable example/group IDs for extension, excluded from features and
-  checked for disjointness using a budgeted external sort if necessary.
-  Reject missing or duplicate example IDs. Never repartition a growing
-  file with `Partition::Seeded`.
+  shards. Use the same table layout, target units and class map. Reject
+  unknown classes, missing or duplicate example IDs, and overlap with
+  held-out groups when a group column is supplied. ID columns are unsigned
+  integers excluded from the model inputs and target. The caller must
+  supply stable IDs and consistent target units. The in-memory ID index
+  has an explicit byte budget and rejects oversized requests; external
+  sorting is not implemented. Never repartition a growing file.
 - Preserve original validation/test membership and training-fit transforms
   exactly. Apply them to new rows; do not refit normalization under learned
   weights or recompute RBF centers. Visit all old training rows followed
-  by new shards in manifest order, once per epoch. Apply existing chunk
+  by new shards in the supplied order, once per epoch. Apply existing chunk
   ordering to the combined stream; batch across shard boundaries, mask
   only the final tail. Recheck memory and update limits before dispatch.
 - Record the parent and append manifest. Reset local epoch, stale count
@@ -113,14 +125,18 @@ child's starting rate, subject to the same checks. Validate before writing:
   validation set may be unrepresentative; report new-cohort performance
   separately on independently held-out rows, not the training shards.
 
-Use a versioned adaptive manifest with immutable snapshot files. Bind each
-snapshot to its generation, epoch, transforms, rate, statistics and checksum.
-Include source/split identities, order version, parent reference, policy
-parameters, controller counters and decision, and latest/best/anchor
-references. Write and flush snapshots before atomically publishing the
-manifest; only then retire unreferenced files. Reject missing, corrupt,
-inconsistent or unsupported state. An interrupted write leaves the previous
-generation usable. Never expose adaptive state as a resumable M4 directory.
+The versioned, checksummed manifest records latest/best/anchor epochs,
+the best calibration moments, stale count, rate cuts and epoch cap. The
+snapshots store source/split identity, transforms, initial rate and optimizer
+state. The policy version and number of cuts reconstruct the next rate and
+stop decision. Extension records the parent data fingerprint, selected epoch,
+snapshot CRC, inherited update count and screening counts. The child data
+fingerprint binds the ordered shard contents, not their paths. Rebuild the
+same dataset for resume; the parent run directory is not needed thereafter.
+Hold an exclusive writer lock, sync each snapshot, then atomically replace
+the manifest before retiring old snapshots. Interruptions before publication
+leave the previous epoch usable; power-loss durability of directory entries is
+not guaranteed. Never expose adaptive state as a resumable M4 directory.
 
 Validate with checked arithmetic:
 
@@ -133,6 +149,25 @@ local_batch_cursor = (accepted_updates - inherited_updates) % batches
 `inherited_updates` is zero for a fresh run. The local cursor is zero at
 epoch boundaries, even if the parent's step is not divisible by the new
 batch count. AdamW bias correction always uses the global count.
+
+```rust,ignore
+let child_data = parent_data.with_training_shards(
+    &shard_paths, Column::Name("example_id".into()), None, id_budget,
+)?;
+let child_config = Config {
+    lr: parent_report.best.next_rate,
+    ..parent_config.clone()
+};
+let child = workflow::fit(
+    &child_config, &device, &child_data,
+    Run::Extend { dir: child_dir, parent: parent_dir, parent_config: &parent_config },
+    false, |_| Ok(()),
+)?;
+```
+
+The child epoch-zero event reports screening against the frozen parent
+limit. Flagged rows still train. The current manifest version rejects
+manifests from the earlier development slice without lineage support.
 
 ## Implementation order and acceptance
 
@@ -151,3 +186,85 @@ record tolerances for GPU metrics before comparing paths and investigate
 any decision divergence. Compact GPU paired reductions, robust quantiles,
 new classes, changed feature spaces, mid-epoch restart and data-free
 continual learning are outside this first implementation.
+
+## Real-data benchmark
+
+Ran the [benchmark example](../../examples/adaptive_benchmark.rs) in
+release mode on an Intel Arc Pro B50, driver 101.9261, Vulkan 1.4.364.
+Optional Vulkan validation was disabled; the existing shader layout
+issue still needs resolution before a validation-clean sign-off.
+
+Input SHA-256 fingerprints (the Concrete input is the CSV export):
+
+| File | SHA-256 |
+|---|---|
+| `concrete.csv` | `a1b556e32d1f78f2cf8f5f112829ef7a3d657b083cf6491ab36655abb415ec0f` |
+| `winequality-white.csv` | `76c3f809815c17c07212622f776311faeb31e87610d52c26d87d6e361b169836` |
+| `bezdekIris.data` | `0fed2a99db77ec533a62dc66894d3ec6df3b58b6a8f3cf4a6b47e4086b7f97dc` |
+
+Each dataset used three paired splits/seeds (17, 29, 41), MLP width 32,
+AdamW, batch 32, CPU shuffle chunks of 256 rows and bounded streaming.
+The source groups were ordered by seed and split at approximately
+40% parent training / 14% new training / 23% validation / 23% test.
+Each recipe (the first seven Concrete inputs, excluding age) or exact
+feature vector (Wine and Iris) stays in one partition. This is an IID
+group split, not a time or population shift. Test metrics were written
+for every method using its validation-selected checkpoint; they did not choose
+a rate, epoch cap or checkpoint.
+
+The parent cap was 8 epochs and the extension cap was 16. Scratch runs
+used the same combined training rows and held-out partitions, with the
+closest whole-epoch cap **not exceeding** the total staged update budget.
+Both scratch methods used the same initialization, preprocessing and
+per-epoch order. Extension used the parent's original normalization and
+best model/rate, rather than fitting new normalization. Initial rates were
+0.015 (Concrete), 0.005 (Wine) and 0.01 (Iris); they were not optimized per
+method. The comparison measures the workflow, not the isolated effect of
+adding rows or changing the controller.
+
+### Observations
+
+Medians of the three runs; RMSE is in MPa, CE in nats. Classification cells
+also show accuracy. The parent has fewer training rows.
+
+| Dataset | Parent only | Extension | Adaptive scratch | Fixed scratch |
+|---|---:|---:|---:|---:|
+| Concrete, RMSE | 14.073 | **11.033** | 11.567 | 11.196 |
+| Wine White, CE / accuracy | 1.136 / 53.6% | 1.142 / 54.6% | 1.141 / 53.1% | 1.166 / 53.9% |
+| Iris, CE / accuracy | 0.404 / 85.3% | 0.259 / 91.2% | 0.322 / 91.2% | **0.198 / 94.1%** |
+
+| Dataset | Extension updates, new / total | Adaptive / fixed scratch updates | Wall time in s: extension new / total / adaptive scratch / fixed scratch |
+|---|---:|---:|---:|
+| Concrete | 288 / 392 | 378 / 378 | 0.165 / 0.252 / 0.205 / 0.157 |
+| Wine White | 747 / 1,243 | 1,162 / 1,743 | 0.392 / 0.694 / 0.446 / 0.437 |
+| Iris | 27 / 43 | 42 / 63 | 0.059 / 0.108 / 0.078 / 0.101 |
+
+Total counts include every parent update, even if the selected parent
+checkpoint predates its last epoch. Times are host wall time for `fit`,
+including validation, publication and each phase's test readback; they
+exclude benchmark input splitting and shard preparation. These short
+runs on a shared machine are not throughput claims. The raw summaries
+also include peak live Vulkan allocation and upload/download bytes;
+the epoch traces include the rate, gain cutoff and next decision.
+
+- **Concrete is the strongest first extension benchmark.** Extension
+  improved over the parent on every split (about 16–22% lower test RMSE)
+  but beat scratch on only one of three paired splits. About 0–1.4% of
+  new rows exceeded the parent threshold; no extension run stopped before
+  its cap.
+- **Wine White is better for testing plateau behavior and class imbalance.**
+  Extension stopped after 9–11 local epochs and had similar CE to scratch.
+  New-row flag rates were 1.46–2.48%, not evidence of calibrated coverage.
+  Median extension macro recall was only 23.8%, despite 54.6% accuracy
+  (45.5% for the training-majority baseline). Report macro recall and
+  class support alongside accuracy; do not infer a benefit on rare classes.
+- **Iris is a smoke test.** Only 21 new and 34 test rows per split: one
+  prediction changes accuracy by 2.94 percentage points, and a single
+  flagged example changes screening by 4.76 points. Fixed-rate scratch
+  had lower CE on all three splits.
+
+For the next benchmark, use labeled data with stable entity IDs and a
+genuine collection-time or source boundary, plus an independently held-out
+incoming-cohort audit set. Keep group split, metrics and update budgets
+fixed before running. These results do not establish drift detection,
+an extension quality advantage, or a wall-time speedup.

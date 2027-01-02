@@ -2,7 +2,10 @@ use std::{env, fs, path::Path, process::Command};
 use vktensor::{
     AdamW, Device, DeviceOptions, Optimizer, TrainingModel, checkpoint,
     dataset::{Column, Dataset, Partition, Schema, Split, Task},
-    workflow::{Config, Mode, Predictor},
+    workflow::{
+        Config, Mode, Predictor,
+        adaptive::{self, Decision, StopReason},
+    },
 };
 
 fn hardware() -> Device {
@@ -50,6 +53,396 @@ fn compare(a: &Path, b: &Path) {
     assert_eq!(a.state.second_moments, b.state.second_moments);
     assert_eq!(a.best.epoch, b.best.epoch);
     assert_eq!(a.best.score, b.best.score);
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn adaptive_fit_pairs_validation_and_changes_rate_at_epoch_boundaries() {
+    let device = hardware();
+    for (mode, train_target) in [
+        (Mode::Resident, 0),
+        (
+            Mode::Streaming {
+                chunk: 7,
+                shuffle: false,
+            },
+            1,
+        ),
+    ] {
+        let dir = env::temp_dir().join(format!(
+            "vktensor-adaptive-{}-{train_target}",
+            std::process::id()
+        ));
+        // Zero normalized inputs leave only the output bias trainable here.
+        let data = Dataset::rows(
+            (0..51)
+                .map(|i| {
+                    let target = if i < 13 {
+                        train_target
+                    } else if i < 46 {
+                        1
+                    } else {
+                        2
+                    };
+                    vec!["0".into(), "0".into(), target.to_string()]
+                })
+                .collect(),
+            schema(false),
+            Partition::Counts([13, 33, 5]),
+        )
+        .unwrap();
+        let cfg = Config {
+            optimizer: Optimizer::Sgd,
+            mode,
+            batch: 4,
+            hidden: 5,
+            epochs: 12,
+            lr: 0.125,
+            ..Config::default()
+        };
+        let mut rates = Vec::new();
+        let report = adaptive::fit(
+            &cfg,
+            &device,
+            &data,
+            adaptive::Run::Start(&dir),
+            train_target == 0,
+            |row| {
+                let epoch = row.training.epoch;
+                assert_eq!(row.training.updates as u64, epoch * 4);
+                assert_eq!(row.training.validation.rows, 33);
+                assert_eq!(row.error_stats.rows(), 33);
+                if let Some((gain, cutoff)) = row.paired_gain {
+                    assert_eq!(gain.rows(), 33);
+                    assert_eq!(cutoff, 0.);
+                    if train_target == 0 {
+                        assert_eq!(gain.mean().unwrap(), 0.);
+                        assert_eq!(row.compared_epoch, Some(0));
+                    } else {
+                        assert!(gain.mean().unwrap() > 0.);
+                        assert_eq!(row.compared_epoch, Some(epoch - 1));
+                        assert_eq!(row.anchor_epoch, epoch);
+                    }
+                }
+                rates.push(row.used_rate);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(rates[0], None);
+        if train_target == 0 {
+            assert_eq!(&rates[1..4], &[Some(0.125); 3]);
+            assert_eq!(&rates[4..7], &[Some(0.0625); 3]);
+            assert_eq!(&rates[7..], &[Some(0.03125); 3]);
+            assert_eq!(report.last_epoch, 9);
+            assert_eq!(report.stop, Some(StopReason::Plateau));
+            assert_eq!(report.final_decision, Decision::Stop(StopReason::Plateau));
+            assert_eq!(report.best_state.updates, 0);
+            assert_eq!(report.best.error_limit.limit(), 1.);
+            assert_eq!(report.test.unwrap().loss, 2.);
+        } else {
+            assert_eq!(&rates[1..], &[Some(0.125); 12]);
+            assert_eq!(report.last_epoch, 12);
+            assert_eq!(report.best_state.updates, 48);
+            assert!(report.test.is_none());
+        }
+        if train_target == 0 {
+            let stopped = adaptive::fit(
+                &cfg,
+                &device,
+                &data,
+                adaptive::Run::Resume(&dir),
+                false,
+                |_| panic!("a plateau stop must survive restart"),
+            )
+            .unwrap();
+            assert_eq!(stopped.last_epoch, 9);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    assert_eq!(device.validation_errors(), 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn adaptive_resume_replays_the_published_rate_cut_and_optimizer_state() {
+    const RESTART: &str = "VKTENSOR_ADAPTIVE_RESTART";
+    let device = hardware();
+    let make_data = |last_target| {
+        Dataset::rows(
+            (0..51)
+                .map(|i| {
+                    vec![
+                        "0".into(),
+                        "0".into(),
+                        if i < 13 {
+                            "1"
+                        } else if i < 46 {
+                            "-1"
+                        } else {
+                            last_target
+                        }
+                        .into(),
+                    ]
+                })
+                .collect(),
+            schema(false),
+            Partition::Counts([13, 33, 5]),
+        )
+        .unwrap()
+    };
+    let data = make_data("0");
+    let cfg = Config {
+        batch: 4,
+        hidden: 5,
+        epochs: 4,
+        lr: 0.125,
+        optimizer: Optimizer::AdamW(AdamW {
+            decay: 0.,
+            ..AdamW::default()
+        }),
+        mode: Mode::Streaming {
+            chunk: 7,
+            shuffle: true,
+        },
+        ..Config::default()
+    };
+    if let Some(dir) = env::var_os(RESTART) {
+        let resumed = adaptive::fit(
+            &cfg,
+            &device,
+            &data,
+            adaptive::Run::Resume(Path::new(&dir)),
+            false,
+            |row| {
+                assert_eq!(row.training.epoch, 4);
+                assert_eq!(row.used_rate, Some(0.0625));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(resumed.last_epoch, 4);
+        assert_eq!(resumed.best.error_limit.limit(), 1.);
+        return;
+    }
+    let root = env::temp_dir().join(format!("vktensor-adaptive-resume-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let interrupted = root.join("interrupted");
+    let continuous = root.join("continuous");
+    adaptive::fit(
+        &cfg,
+        &device,
+        &data,
+        adaptive::Run::Start(&continuous),
+        false,
+        |_| Ok(()),
+    )
+    .unwrap();
+    let result = adaptive::fit(
+        &Config {
+            epochs: 3,
+            ..cfg.clone()
+        },
+        &device,
+        &data,
+        adaptive::Run::Start(&interrupted),
+        false,
+        |row| {
+            if row.training.epoch == 3 {
+                assert_eq!(row.decision, Decision::Continue { rate: 0.0625 });
+                return Err(vktensor::Error::Data("interrupt after publication".into()));
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, Err(vktensor::Error::Data(message)) if message == "interrupt after publication")
+    );
+    assert!(
+        adaptive::fit(
+            &cfg,
+            &device,
+            &make_data("1"),
+            adaptive::Run::Resume(&interrupted),
+            false,
+            |_| panic!("mismatched data must fail before training")
+        )
+        .is_err()
+    );
+    assert!(
+        Command::new(env::current_exe().unwrap())
+            .args([
+                "--include-ignored",
+                "--exact",
+                "adaptive_resume_replays_the_published_rate_cut_and_optimizer_state"
+            ])
+            .env(RESTART, &interrupted)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let state = |dir: &Path| checkpoint::load(dir.join("epoch-4.vkt")).unwrap().state;
+    let (a, b) = (state(&interrupted), state(&continuous));
+    assert_eq!((a.updates, b.updates), (16, 16));
+    assert_eq!(a.parameters, b.parameters);
+    assert!(a.first_moments.iter().any(|&moment| moment != 0.));
+    assert_eq!(a.first_moments, b.first_moments);
+    assert_eq!(a.second_moments, b.second_moments);
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(device.validation_errors(), 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn adaptive_extension_forks_best_screens_shards_and_resumes_with_global_steps() {
+    let device = hardware();
+    let parent_data = || {
+        Dataset::rows(
+            (0..51)
+                .map(|i| {
+                    vec![
+                        "0".into(),
+                        "0".into(),
+                        if i < 13 { "1" } else { "0.5" }.into(),
+                        i.to_string(),
+                    ]
+                })
+                .collect(),
+            schema(false),
+            Partition::Counts([13, 33, 5]),
+        )
+        .unwrap()
+    };
+    let root = env::temp_dir().join(format!("vktensor-adaptive-extend-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let parent = root.join("parent");
+    let shard_a = root.join("shard-a.csv");
+    let shard_b = root.join("shard-b.csv");
+    fs::write(&shard_a, "0,0,-100,51\n0,0,-100,52\n").unwrap();
+    fs::write(&shard_b, "0,0,-100,53\n0,0,-100,54\n0,0,-100,55\n").unwrap();
+    let shards = [shard_a, shard_b];
+    let child_data = || {
+        parent_data()
+            .with_training_shards(&shards, Column::Index(3), None, 4096)
+            .unwrap()
+    };
+    let parent_config = Config {
+        batch: 4,
+        hidden: 5,
+        epochs: 2,
+        lr: 0.125,
+        ..Config::default()
+    };
+    let report = adaptive::fit(
+        &parent_config,
+        &device,
+        &parent_data(),
+        adaptive::Run::Start(&parent),
+        false,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(report.best_state.updates, 4);
+    assert_eq!(report.last_epoch, 2);
+    let parent_manifest = fs::read(parent.join("adaptive.manifest")).unwrap();
+    for (i, mode) in [
+        Mode::Resident,
+        Mode::Streaming {
+            chunk: 7,
+            shuffle: false,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = root.join(format!("child-{i}"));
+        let mut config = Config {
+            mode,
+            lr: report.best.next_rate,
+            epochs: 1,
+            ..parent_config.clone()
+        };
+        let data = child_data();
+        let child = adaptive::fit(
+            &config,
+            &device,
+            &data,
+            adaptive::Run::Extend {
+                dir: &dir,
+                parent: &parent,
+                parent_config: &parent_config,
+            },
+            false,
+            |row| {
+                assert_eq!(row.training.validation.rows, 33);
+                match row.training.epoch {
+                    0 => {
+                        assert_eq!(row.training.updates, 4);
+                        let screening = row.screening.unwrap();
+                        assert_eq!((screening.rows, screening.flagged), (5, 5));
+                    }
+                    1 => assert_eq!(row.training.updates, 9),
+                    _ => unreachable!(),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(child.best.epoch, 0);
+        assert_eq!(child.best_state.parameters, report.best_state.parameters);
+        assert_eq!(
+            child.best_state.first_moments,
+            report.best_state.first_moments
+        );
+        assert_eq!(
+            child.best_state.second_moments,
+            report.best_state.second_moments
+        );
+        assert_eq!(child.lineage.unwrap().parent_epoch, 1);
+        config.epochs = 3;
+        let reordered = parent_data()
+            .with_training_shards(
+                &[shards[1].clone(), shards[0].clone()],
+                Column::Index(3),
+                None,
+                4096,
+            )
+            .unwrap();
+        assert!(
+            adaptive::fit(
+                &config,
+                &device,
+                &reordered,
+                adaptive::Run::Resume(&dir),
+                false,
+                |_| { panic!("reordered shards must fail before training") }
+            )
+            .is_err()
+        );
+        let resumed = adaptive::fit(
+            &Config {
+                epochs: 2,
+                ..config
+            },
+            &device,
+            &child_data(),
+            adaptive::Run::Resume(&dir),
+            false,
+            |row| {
+                assert_eq!(row.training.epoch, 2);
+                assert_eq!(row.training.updates, 14);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(resumed.lineage.unwrap().screening.flagged, 5);
+    }
+    assert_eq!(
+        fs::read(parent.join("adaptive.manifest")).unwrap(),
+        parent_manifest
+    );
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(device.validation_errors(), 0);
 }
 
 #[test]

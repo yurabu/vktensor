@@ -22,8 +22,9 @@ See the [crate specification](specs/README.md) for current requirements.
 
 ## Design goal
 
-Prioritize GPU-local processing and measured reductions in data movement
-and host synchronization over general-purpose model support. Keep model
+Prioritize reliable adaptive training and continuation with new data.
+Use GPU-local processing and measured reductions in data movement
+and host synchronization to serve that workflow, not as release gates. Keep model
 state on the GPU across repeated operations. Upload datasets once
 when they fit the memory budget; otherwise stream them through bounded buffers.
 Support both multilayer perceptrons (MLPs) and Gaussian radial basis function
@@ -223,16 +224,20 @@ The workflow estimates model, dataset, scratch, and staging bytes and
 rejects configurations that exceed the host or device dataset budget.
 It does not silently change the batch size, execution mode, or device.
 
-## Proposed adaptive workflow
+## Primary workflow: adaptive training
 
 The [F9 implementation plan](specs/adaptive-training.md) adds a host
 controller above the existing training plans, not a third optimizer.
-Today [fit](../src/workflow.rs) uses one rate, strict validation best
-and optional patience. The proposed path separates three decisions:
+[`workflow::fit`](../src/workflow/adaptive/runner.rs) starts or resumes a
+durable adaptive run. The fixed-rate runner remains as a benchmark baseline,
+not an architectural requirement. Prioritize verified adaptive restart and
+new training data over replay, asynchronous overlap, kernel optimization,
+new models, and a general-purpose release. Retain those features where they
+support or measure the primary workflow; do not gate adaptive delivery on them.
 
 | Owner | Input and responsibility |
 |---|---|
-| Dataset | Bind immutable training shards to the original split and transforms. Only explicit extension can add rows. |
+| Dataset | Verify the original split and transforms on resume. Explicit extension appends immutable CSV training shards without refitting transforms or changing held-out membership. |
 | Evaluation | Stream valid labeled rows through current and anchor snapshots. Compute a model-specific error fence and paired progress statistics without retaining per-row history. |
 | Controller | Choose the next epoch's rate or stop. Keep the progress anchor separate from the lowest-loss model. |
 | Persistence | Publish the decision and latest, best and anchor references together. Resume the same generation or fork best into a new one. |
@@ -244,6 +249,12 @@ the previous restart point intact. No per-update statistics readback or
 new inference dependency is required. The first implementation pays for
 a second validation forward pass; measure that cost separately from
 training and include both snapshots in admission checks.
+
+The run directory owns restart state; a standalone model file does not.
+Latest, best and anchor are independent roles, even when they reference the
+same epoch. A manifest selects the published state; unpublished files do
+not drive recovery. Resident data and bounded streaming share this policy.
+GPU replay is deferred until extension defines a generation-local cursor.
 
 ## Evolution and verification
 

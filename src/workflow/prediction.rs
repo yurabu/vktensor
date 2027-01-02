@@ -1,6 +1,9 @@
 use super::*;
 
-fn scores(row: &[f32]) -> Result<(usize, f64)> {
+pub(super) fn scores(row: &[f32]) -> Result<(usize, f64)> {
+    if row.is_empty() {
+        return Err(Error::Data("empty prediction row".into()));
+    }
     if row.iter().any(|v| !v.is_finite()) {
         return Err(Error::Data("non-finite prediction".into()));
     }
@@ -8,6 +11,41 @@ fn scores(row: &[f32]) -> Result<(usize, f64)> {
     let max = f64::from(row[best]);
     let sum = row.iter().map(|&v| (f64::from(v) - max).exp()).sum::<f64>();
     Ok((best, sum))
+}
+
+pub(super) fn cross_entropy(row: &[f32], class: usize, best: usize, sum: f64) -> f64 {
+    sum.ln() - (f64::from(row[class]) - f64::from(row[best]))
+}
+
+pub(super) struct RowScore {
+    pub(super) error: f64,
+    pub(super) loss: f64,
+    prediction: usize,
+    class: Option<usize>,
+}
+
+pub(super) fn row_score(row: &[f32], target: f32) -> Result<RowScore> {
+    if row.len() == 1 {
+        let error = adaptive::regression_error(row[0], target)?;
+        return Ok(RowScore {
+            error,
+            loss: error.powi(2),
+            prediction: 0,
+            class: None,
+        });
+    }
+    let class = target as usize;
+    if class >= row.len() || class as f32 != target {
+        return Err(Error::Data("invalid evaluation class".into()));
+    }
+    let (prediction, sum) = scores(row)?;
+    let error = cross_entropy(row, class, prediction, sum);
+    Ok(RowScore {
+        error,
+        loss: error,
+        prediction,
+        class: Some(class),
+    })
 }
 
 pub(super) struct Accumulator {
@@ -36,21 +74,15 @@ impl Accumulator {
         })
     }
 
-    pub(super) fn add(&mut self, row: &[f32], target: f32) -> Result<()> {
-        let (best, sum) = scores(row)?;
-        if row.len() == 1 {
-            self.metrics.loss += (f64::from(row[0]) - f64::from(target)).powi(2);
-        } else {
-            let class = target as usize;
-            if class >= row.len() || class as f32 != target {
-                return Err(Error::Data("invalid evaluation class".into()));
-            }
-            self.metrics.confusion[class * row.len() + best] += 1;
-            self.correct += usize::from(class == best);
-            self.metrics.loss += sum.ln() - (f64::from(row[class]) - f64::from(row[best]));
+    pub(super) fn add(&mut self, row: &[f32], target: f32) -> Result<RowScore> {
+        let score = row_score(row, target)?;
+        if let Some(class) = score.class {
+            self.metrics.confusion[class * row.len() + score.prediction] += 1;
+            self.correct += usize::from(class == score.prediction);
         }
+        self.metrics.loss += score.loss;
         self.metrics.rows += 1;
-        Ok(())
+        Ok(score)
     }
 
     pub(super) fn finish(mut self) -> Result<Metrics> {

@@ -57,6 +57,82 @@ fn collect(
 }
 
 #[test]
+fn training_shards_preserve_transforms_and_reject_id_overlap() {
+    let fixture = Fixture::new();
+    let file = fixture.0.join("parent.csv");
+    fs::write(
+        &file,
+        "x,label,id,group\n0,a,1,1\n2,b,2,2\n4,a,3,3\n6,b,4,4",
+    )
+    .unwrap();
+    let make_parent = || {
+        Dataset::csv(
+            &file,
+            Schema {
+                header: true,
+                features: vec![Column::Name("x".into())],
+                target: Column::Name("label".into()),
+                task: Task::Classification(vec!["b".into(), "a".into()]),
+            },
+            Partition::Counts([2, 1, 1]),
+        )
+        .unwrap()
+    };
+    let extend = |data: Dataset, path: PathBuf, budget| {
+        data.with_training_shards(
+            &[path],
+            Column::Name("id".into()),
+            Some(Column::Name("group".into())),
+            budget,
+        )
+    };
+    for (text, expected) in [
+        ("x,label,id,group\n9,a,3,5", "duplicate example"),
+        ("x,label,id,group\n9,a,5,3", "group overlaps"),
+        ("x,label,id,group\n9,c,5,5", "unknown class"),
+        ("x,label,id,group\n9,a,,5", "missing fields"),
+        ("x,label,group,id\n9,a,5,5", "shard header"),
+    ] {
+        assert!(
+            extend(make_parent(), fixture.csv(text), 4096)
+                .unwrap_err()
+                .to_string()
+                .contains(expected)
+        );
+    }
+    let path = fixture.csv("x,label,id,group\n9,a,5,1\n11,b,6,6");
+    assert!(matches!(
+        extend(make_parent(), path.clone(), 0),
+        Err(Error::ResourceLimit(_))
+    ));
+    let parent = make_parent();
+    let held = collect(&parent, Split::Validation, 1, Order::Sequential);
+    let child = extend(parent, path.clone(), 4096).unwrap();
+    assert_eq!(child.counts, [4, 1, 1]);
+    assert_eq!(child.means, [1.]);
+    assert_eq!(child.scales, [1.]);
+    assert_eq!(
+        collect(&child, Split::Validation, 1, Order::Sequential),
+        held
+    );
+    assert_eq!(
+        collect(&child, Split::Train, 3, Order::Sequential),
+        [
+            (0, vec![-1.], 1.),
+            (1, vec![1.], 0.),
+            (4, vec![8.], 1.),
+            (5, vec![10.], 0.)
+        ]
+    );
+    assert!(
+        extend(child, path, 4096)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate example")
+    );
+}
+
+#[test]
 fn csv_and_memory_agree_and_fit_training_only() {
     let fixture = Fixture::new();
     let schema = Schema {

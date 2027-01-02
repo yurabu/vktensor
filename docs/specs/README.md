@@ -35,13 +35,15 @@ workflow, preserving M4 streaming and M5 resident semantics.
 public API, provides an end-to-end dataset example, and publishes a v1.0 release with
 full evidence.
 
-The [adaptive training plan](adaptive-training.md) proposes an opt-in
-post-M8 workflow: learn labeled error limits, adjust the rate on validation
-plateaus and continue from a selected model with additional training data.
-It is not a current requirement or verified feature.
+The [adaptive training plan](adaptive-training.md) defines the primary
+workflow. It learns labeled error limits, adjusts the rate on validation
+plateaus and resumes the same dataset from a durable epoch boundary.
+Explicit extension with training-only CSV shards is implemented. The
+[first matched real-data benchmark](adaptive-training.md#real-data-benchmark)
+is recorded; GPU replay is deferred.
 
-The [next development steps](roadmap.md) order the post-M8 work: develop
-adaptive training alongside compact metrics and production measurements, then the C1 tiled GEMM, then
+The [next development steps](roadmap.md) prioritize adaptive training over
+the secondary tracks: compact metrics and production measurements, the C1 tiled GEMM, then
 the first application vertical (deeper MLP/autoencoder or a small CNN), then the video
 and 3D verticals. They also keep the extension menu (layer/model ops, tensor
 representation, precision/kernels, scheduling, data I/O, training quality,

@@ -69,6 +69,7 @@ const TRAILER_BYTES: usize = 4;
 /// Shuffle algorithm supported by this checkpoint version.
 pub const SHUFFLE_VERSION: u32 = 1;
 pub(crate) const WORKFLOW_ORDER: u32 = 4;
+pub(crate) const ADAPTIVE_ORDER: u32 = 5;
 
 /// Output preprocessing in the model's output order.
 #[derive(Clone, Debug)]
@@ -263,7 +264,7 @@ impl Checkpoint {
                 "invalid or incompatible target preprocessing",
             ));
         }
-        if !matches!(self.shuffle_version, SHUFFLE_VERSION | WORKFLOW_ORDER)
+        if !matches!(self.shuffle_version, SHUFFLE_VERSION | WORKFLOW_ORDER | ADAPTIVE_ORDER)
             || !self.learning_rate.is_finite()
             || self.learning_rate <= 0.0
             || !self.best.score.is_finite()
@@ -320,14 +321,14 @@ fn section_sizes(checkpoint: &Checkpoint) -> Result<(usize, usize)> {
     Ok((state_bytes, metadata_bytes))
 }
 
-struct Crc32(u32);
+pub(crate) struct Crc32(u32);
 
 impl Crc32 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(u32::MAX)
     }
 
-    fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         const TABLE: [u32; 256] = {
             let mut table = [0; 256];
             let mut i = 0;
@@ -352,7 +353,7 @@ impl Crc32 {
         }
     }
 
-    fn finish(self) -> u32 {
+    pub(crate) fn finish(self) -> u32 {
         !self.0
     }
 }
@@ -833,7 +834,7 @@ fn create_temp(path: &Path) -> Result<(PathBuf, fs::File)> {
     .into())
 }
 
-fn replace(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
+pub(crate) fn replace(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
     let (temporary, mut file) = create_temp(path)?;
     let result = write(&mut file).and_then(|()| file.sync_all().map_err(Into::into));
     drop(file);

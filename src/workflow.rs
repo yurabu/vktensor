@@ -1,7 +1,8 @@
-//! Fixed-shape training with either a resident dataset or one reusable upload slot.
+//! Adaptive training with resident data or a bounded upload slot.
+//! [`fit`] is the durable workflow; [`Config::fit`] is the fixed-rate baseline.
 use crate::{
     AdamW, Batch, Device, Error, Loss, Optimizer, ResidentTraining, Result, Tensor, TrainingModel,
-    TrainingPlan,
+    TrainingPlan, TrainingState,
     checkpoint::{self, Best, Checkpoint, Target, WORKFLOW_ORDER},
     dataset::{Dataset, Order, Split},
     initialization,
@@ -10,6 +11,8 @@ use crate::{
 };
 use std::{fs, path::Path, time::Instant};
 
+pub mod adaptive;
+pub use adaptive::{AdaptiveEpoch, AdaptiveReport, BestModel, Lineage, Run, fit};
 mod centers;
 mod prediction;
 use prediction::Accumulator;
@@ -80,6 +83,24 @@ impl<'a> Session<'a> {
         split: Split,
         epoch: u64,
         stats: &mut Epoch,
+        run: impl FnMut(
+            &mut Buffers,
+            &mut Tensor,
+            &mut [f32],
+            usize,
+            &[f32],
+            &mut Epoch,
+        ) -> Result<()>,
+    ) -> Result<()> {
+        self.batches_from(split, epoch, 0, stats, run)
+    }
+
+    fn batches_from(
+        &mut self,
+        split: Split,
+        epoch: u64,
+        skip: usize,
+        stats: &mut Epoch,
         mut run: impl FnMut(
             &mut Buffers,
             &mut Tensor,
@@ -96,6 +117,9 @@ impl<'a> Session<'a> {
             Split::Test => 2,
         };
         let expected = self.data.counts[idx];
+        if skip >= expected {
+            return Err(Error::InvalidTraining("empty batch range"));
+        }
         let mut block = |start: usize, x: &[f32], y: &[f32]| -> Result<()> {
             if !x.is_empty() {
                 let now = Instant::now();
@@ -117,7 +141,7 @@ impl<'a> Session<'a> {
         };
         if cfg.mode == Mode::Resident {
             let start = self.data.counts[..idx].iter().sum::<usize>();
-            return block(start, &[], &self.y[start..start + expected]);
+            return block(start + skip, &[], &self.y[start + skip..start + expected]);
         }
         let order = if epoch != 0 && matches!(cfg.mode, Mode::Streaming { shuffle: true, .. }) {
             Order::ChunkShuffle {
@@ -133,6 +157,9 @@ impl<'a> Session<'a> {
         self.data
             .visit(split, self.chunk, order, |_, features, target| {
                 seen += 1;
+                if seen <= skip {
+                    return Ok(());
+                }
                 self.x.extend_from_slice(features);
                 self.y.push(target);
                 if self.y.len() == self.rows {
@@ -155,6 +182,7 @@ impl<'a> Session<'a> {
         &mut self,
         plan: &mut TrainingPlan,
         epoch: u64,
+        rate: f32,
         limit: Option<usize>,
     ) -> Result<Epoch> {
         let cfg = self.config;
@@ -179,9 +207,9 @@ impl<'a> Session<'a> {
                 };
                 let begin = Instant::now();
                 let work = match (&buf.y, &buf.labels) {
-                    (Some(y), None) => plan.step(&buf.x, y, batch, cfg.lr, loss)?,
+                    (Some(y), None) => plan.step(&buf.x, y, batch, rate, loss)?,
                     (None, Some(labels)) => {
-                        plan.step_classes(&buf.x, labels, batch, cfg.lr, loss)?
+                        plan.step_classes(&buf.x, labels, batch, rate, loss)?
                     }
                     _ => return Err(Error::InvalidTraining("missing target storage")),
                 };
@@ -614,6 +642,10 @@ impl Config {
     }
 
     fn validate_checkpoint(&self, data: &Dataset, saved: &Checkpoint) -> Result<()> {
+        self.validate_snapshot(data, saved, WORKFLOW_ORDER, 0)
+    }
+
+    fn validate_snapshot(&self, data: &Dataset, saved: &Checkpoint, order: u32, inherited: u32) -> Result<()> {
         let state = &saved.state;
         let target_ok = match &saved.target {
             Target::Classification { classes } => *classes == data.classes,
@@ -621,7 +653,7 @@ impl Config {
                 data.classes.is_empty() && means == &[0.] && scales == &[1.]
             }
         };
-        if saved.shuffle_version != WORKFLOW_ORDER
+        if saved.shuffle_version != order
             || saved.dataset_checksum != data.fingerprint
             || saved.split_id != self.split_id(data)
             || saved.seed != self.seed
@@ -643,8 +675,10 @@ impl Config {
             || state.model != self.model
             || state.optimizer != self.optimizer
             || saved.next_epoch - 1 > self.epochs
-            || u64::from(state.updates)
-                != (saved.next_epoch - 1) * data.counts[0].div_ceil(self.batch) as u64
+            || (saved.next_epoch - 1)
+                .checked_mul(data.counts[0].div_ceil(self.batch) as u64)
+                .and_then(|n| n.checked_add(u64::from(inherited)))
+                != Some(u64::from(state.updates))
         {
             return Err(Error::InvalidTraining(
                 "checkpoint does not match dataset, order, epoch budget or model settings",
@@ -653,16 +687,16 @@ impl Config {
         Ok(())
     }
 
-    fn save(
+    fn snapshot(
         &self,
         data: &Dataset,
-        plan: &TrainingPlan,
-        dir: &Path,
+        state: TrainingState,
         epoch: u64,
         best: Best,
-    ) -> Result<()> {
-        let snapshot = Checkpoint {
-            state: plan.state()?,
+        order: u32,
+    ) -> Checkpoint {
+        Checkpoint {
+            state,
             features: data.features.clone(),
             input_means: data.means.iter().copied().map(f64::from).collect(),
             input_scales: data.scales.iter().copied().map(f64::from).collect(),
@@ -680,10 +714,21 @@ impl Config {
             next_epoch: epoch + 1,
             dataset_checksum: data.fingerprint,
             split_id: self.split_id(data),
-            shuffle_version: WORKFLOW_ORDER,
+            shuffle_version: order,
             learning_rate: self.lr,
             best,
-        };
+        }
+    }
+
+    fn save(
+        &self,
+        data: &Dataset,
+        plan: &TrainingPlan,
+        dir: &Path,
+        epoch: u64,
+        best: Best,
+    ) -> Result<()> {
+        let snapshot = self.snapshot(data, plan.state()?, epoch, best, WORKFLOW_ORDER);
         if best.epoch == epoch {
             checkpoint::save(dir.join(format!("best-{epoch}.vkt")), &snapshot)
                 .map_err(data_error)?;
@@ -782,7 +827,7 @@ impl Config {
                 row.train_seconds = now.elapsed().as_secs_f64();
                 row
             } else {
-                session.train(&mut plan, next, None)?
+                session.train(&mut plan, next, self.lr, None)?
             };
             row.validation = session.evaluate(&plan, Split::Validation)?;
             let previous = best.epoch;
@@ -849,13 +894,13 @@ impl Config {
         let mut plan = self.initialize(device, data)?;
         let initial = plan.state()?;
         if warmup > 0 {
-            session.train(&mut plan, 1, Some(warmup))?;
+            session.train(&mut plan, 1, self.lr, Some(warmup))?;
             drop(plan);
             plan = TrainingPlan::from_state(device, &initial)?;
         }
         plan.enable_timing()?;
         let before = device.counters();
-        let mut row = session.train(&mut plan, 1, None)?;
+        let mut row = session.train(&mut plan, 1, self.lr, None)?;
         let after = device.counters();
         row.allocations = after.device_memory_allocations - before.device_memory_allocations;
         row.pipeline_creations = after.pipeline_creations - before.pipeline_creations;

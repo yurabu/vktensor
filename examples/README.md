@@ -8,6 +8,72 @@ Full flag references live in the per-example guides:
 [M3](m3/README.md) and [M4](m4/README.md). The `m2_benchmark` and `m5` examples
 have no README; use `-- --help` or the linked specifications below.
 
+## Adaptive training benchmark
+
+The [adaptive benchmark](adaptive_benchmark.rs) compares a parent-only
+model, extension from its best checkpoint, and adaptive and fixed-rate
+training from scratch. It runs three paired splits and writes per-phase
+`summary.csv`, per-epoch `epochs.csv` and `device.txt` to a **new** output
+directory. Run the commands below in PowerShell from the repository root.
+A physical Vulkan GPU is required. Leave `VKTENSOR_VALIDATION` unset for
+these runs because of the [known shader-layout issue](../docs/specs/adaptive-training.md#real-data-benchmark).
+If you have more than one GPU, append its Vulkan device index to any run
+command.
+
+### Iris: quickest run, no conversion
+
+```powershell
+New-Item -ItemType Directory -Force -Path .\data\iris | Out-Null
+Invoke-WebRequest 'https://archive.ics.uci.edu/static/public/53/iris.zip' `
+  -OutFile .\data\iris.zip -UseBasicParsing
+Expand-Archive .\data\iris.zip -DestinationPath .\data\iris -Force
+
+cargo run --release --example adaptive_benchmark -- iris .\data\iris\bezdekIris.data .\target\adaptive-iris
+```
+
+### Concrete: recommended for testing training with additional data
+
+```powershell
+New-Item -ItemType Directory -Force -Path .\data\concrete | Out-Null
+Invoke-WebRequest 'https://archive.ics.uci.edu/static/public/165/concrete+compressive+strength.zip' `
+  -OutFile .\data\concrete.zip -UseBasicParsing
+Expand-Archive .\data\concrete.zip -DestinationPath .\data\concrete -Force
+```
+
+Open `.\data\concrete\Concrete_Data.xls` in Excel or LibreOffice Calc and
+export the first worksheet as `.\data\concrete\concrete.csv`. Use a comma
+as the field separator and a period as the decimal separator. Keep all
+1,030 data rows in their original order: eight input columns, then strength
+in MPa. The original `Cement` header is optional.
+
+```powershell
+cargo run --release --example adaptive_benchmark -- concrete .\data\concrete\concrete.csv .\target\adaptive-concrete
+```
+
+### Wine Quality White: classification and early stopping
+
+Use the white-wine file as downloaded. The benchmark reads its semicolon
+delimiters and header; do not convert it to comma-separated CSV.
+
+```powershell
+New-Item -ItemType Directory -Force -Path .\data\wine | Out-Null
+Invoke-WebRequest 'https://archive.ics.uci.edu/static/public/186/wine+quality.zip' `
+  -OutFile .\data\wine.zip -UseBasicParsing
+Expand-Archive .\data\wine.zip -DestinationPath .\data\wine -Force
+
+cargo run --release --example adaptive_benchmark -- wine-white .\data\wine\winequality-white.csv .\target\adaptive-wine
+```
+
+### Read the results
+
+The benchmark creates the output directory itself. For a rerun, choose a
+new output path (for example, `.\target\adaptive-iris-2`). Open `summary.csv` in
+that directory to compare held-out loss across the four methods. Open
+`epochs.csv` to see learning-rate cuts and `plateau` stop decisions.
+
+See [the protocol and recorded results](../docs/specs/adaptive-training.md#real-data-benchmark)
+for split rules, update budgets and interpretation.
+
 ## How the runtime works
 
 `vktensor` trains FP32 networks entirely on one Vulkan GPU. A run is:

@@ -9,6 +9,8 @@ use std::{
 
 const LINE: usize = 64 * 1024;
 const IO: usize = 64 * 1024;
+pub(super) const FILE_BUFFER_BYTES: u128 =
+    (IO + 2 * LINE + 1) as u128 + size_of::<Cow<'_, str>>() as u128 * (LINE + 1) as u128;
 
 #[derive(Debug)]
 pub(super) enum Input {
@@ -28,6 +30,7 @@ pub(super) struct Table {
     higgs: Option<usize>,
     offsets: [u64; 3],
     checksums: [u64; 3],
+    header_names: Vec<String>,
 }
 
 fn fields(mut line: &str) -> std::result::Result<Vec<Cow<'_, str>>, String> {
@@ -178,15 +181,22 @@ impl Table {
                         .sum::<u128>()
                     + cow * self.width as u128
             }
-            Input::File(_) => (IO + 2 * LINE + 1) as u128 + cow * (LINE + 1) as u128,
+            Input::File(_) => FILE_BUFFER_BYTES,
         };
-        source + (self.features.capacity() * size_of::<usize>()) as u128
+        source
+            + (self.features.capacity() * size_of::<usize>()) as u128
+            + (self.header_names.capacity() * size_of::<String>()) as u128
+            + self
+                .header_names
+                .iter()
+                .map(|name| name.capacity() as u128)
+                .sum::<u128>()
     }
 
     fn walk(
         &self,
         select: Option<Split>,
-        mut row: impl FnMut(usize, Split, &mut [f32], &str) -> Result<()>,
+        mut row: impl FnMut(usize, Split, &mut [f32], &str, &[Cow<'_, str>]) -> Result<()>,
     ) -> Result<Scan> {
         let name = self.input.name();
         let header = usize::from(self.header);
@@ -272,7 +282,7 @@ impl Table {
                 }
             }
             scan.digests[s].add(&record.0.to_le_bytes());
-            row(id, split, &mut x, label)
+            row(id, split, &mut x, label, cells)
         })?;
         let expected = if direct.is_some() {
             limit
@@ -302,7 +312,7 @@ impl Table {
         classes: &[String],
         emit: &mut impl FnMut(usize, &mut [f32], f32) -> Result<()>,
     ) -> Result<()> {
-        let scan = self.walk(Some(split), |id, _, x, target| {
+        let scan = self.walk(Some(split), |id, _, x, target, _| {
             let y = if classes.is_empty() {
                 number(target).ok_or_else(|| self.target_error(id, "expected finite number"))?
             } else {
@@ -322,6 +332,162 @@ impl Table {
         }
         Ok(())
     }
+
+    pub(super) fn id_column(&self, column: &Column) -> Result<usize> {
+        let index = match column {
+            Column::Index(i) if !self.header && *i < self.width => Some(*i),
+            Column::Name(name) if self.header => self.header_names.iter().position(|n| n == name),
+            _ => None,
+        };
+        index
+            .filter(|i| *i != self.target && !self.features.contains(i))
+            .ok_or_else(|| Error::Data("extension ID must be a separate table column".into()))
+    }
+
+    pub(super) fn ids(
+        &self,
+        id_column: usize,
+        group_column: Option<usize>,
+        mut emit: impl FnMut(u64, Option<u64>, Split) -> Result<()>,
+    ) -> Result<()> {
+        let scan = self.walk(None, |_, split, _, _, cells| {
+            let (id, group) = identifiers(cells, id_column, group_column)?;
+            emit(id, group, split)
+        })?;
+        if self.checksums != scan.digests.map(|d| d.0) {
+            return Err(Error::Data("parent table contents changed".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn shard(
+        &self,
+        path: PathBuf,
+        classes: &[String],
+        ids: (usize, Option<usize>),
+        mut emit: impl FnMut(u64, Option<u64>, f32) -> Result<()>,
+    ) -> Result<Shard> {
+        let mut shard = Shard {
+            input: Input::File(path),
+            rows: 0,
+            fingerprint: 0,
+        };
+        let (fingerprint, rows) = self.scan_shard(&shard, classes, ids, |_, _, y, id, group| {
+            emit(id, group, y)
+        })?;
+        shard.fingerprint = fingerprint;
+        shard.rows = rows;
+        Ok(shard)
+    }
+
+    fn scan_shard(
+        &self,
+        shard: &Shard,
+        classes: &[String],
+        ids: (usize, Option<usize>),
+        mut emit: impl FnMut(usize, &mut [f32], f32, u64, Option<u64>) -> Result<()>,
+    ) -> Result<(u64, usize)> {
+        let mut digest = Digest::new();
+        let mut x = vec![0.; self.features.len()];
+        let header = usize::from(self.header);
+        let rows = shard
+            .input
+            .scan(0, 0, usize::MAX, |line, _, cells| {
+                let at = |message| {
+                    Error::Data(format!(
+                        "{} row {}: {message}",
+                        shard.input.name(),
+                        line + 1
+                    ))
+                };
+                if cells.len() != self.width || cells.iter().any(|value| value.is_empty()) {
+                    return Err(at("missing fields or incompatible column count"));
+                }
+                if line < header
+                    && cells
+                        .iter()
+                        .map(|s| s.as_ref())
+                        .ne(self.header_names.iter().map(String::as_str))
+                {
+                    return Err(at("shard header does not match parent"));
+                }
+                for cell in cells {
+                    digest.add(cell.as_bytes());
+                }
+                if line < header {
+                    return Ok(());
+                }
+                for (value, &column) in x.iter_mut().zip(&self.features) {
+                    *value = number(&cells[column]).ok_or_else(|| at("expected finite feature"))?;
+                }
+                let y = if classes.is_empty() {
+                    number(&cells[self.target]).ok_or_else(|| at("expected finite target"))?
+                } else {
+                    classes
+                        .iter()
+                        .position(|class| class == cells[self.target].as_ref())
+                        .ok_or_else(|| at("unknown class"))? as f32
+                };
+                let (id, group) = identifiers(cells, ids.0, ids.1)?;
+                emit(line - header, &mut x, y, id, group)
+            })?
+            .saturating_sub(header);
+        if rows == 0 {
+            return Err(Error::Data(format!(
+                "{}: empty training shard",
+                shard.input.name()
+            )));
+        }
+        Ok((digest.0, rows))
+    }
+
+    pub(super) fn visit_shard(
+        &self,
+        shard: &Shard,
+        classes: &[String],
+        ids: (usize, Option<usize>),
+        emit: impl FnMut(usize, &mut [f32], f32, u64, Option<u64>) -> Result<()>,
+    ) -> Result<()> {
+        if self.scan_shard(shard, classes, ids, emit)? != (shard.fingerprint, shard.rows) {
+            return Err(Error::Data(format!(
+                "{}: training shard changed",
+                shard.input.name()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Shard {
+    input: Input,
+    pub rows: usize,
+    pub fingerprint: u64,
+}
+
+impl Shard {
+    pub(super) fn path_bytes(&self) -> u128 {
+        match &self.input {
+            Input::File(path) => path.capacity() as u128,
+            Input::Memory(_) => 0,
+        }
+    }
+}
+
+fn identifiers(
+    cells: &[Cow<'_, str>],
+    id: usize,
+    group: Option<usize>,
+) -> Result<(u64, Option<u64>)> {
+    let parse = |i: usize| {
+        cells[i].parse::<u64>().map_err(|_| {
+            Error::Data(format!(
+                "column {}: expected unsigned integer identifier",
+                i + 1
+            ))
+        })
+    };
+    Ok((parse(id)?, group.map(parse).transpose()?))
 }
 
 fn number(s: &str) -> Option<f32> {
@@ -436,6 +602,7 @@ pub(super) fn prepare(
         higgs,
         offsets: [0; 3],
         checksums: [0; 3],
+        header_names: if schema.header { first } else { Vec::new() },
     };
     let mut counts = counts;
     if let Some(n) = higgs {
@@ -445,7 +612,7 @@ pub(super) fn prepare(
     let mut m2 = vec![0f64; means.len()];
     let mut n = 0usize;
     let mut labels = BTreeMap::<String, ([usize; 3], usize)>::new();
-    let scan = table.walk(None, |id, split, x, target| {
+    let scan = table.walk(None, |id, split, x, target, _| {
         if matches!(schema.task, Task::Classification(_)) {
             if !labels.contains_key(target) {
                 if labels.len() >= 65_536 {
